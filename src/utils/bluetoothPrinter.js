@@ -19,13 +19,42 @@ const LINE_WIDTH = 32;
 const DIVIDER = '-'.repeat(LINE_WIDTH);
 const CHUNK_SIZE = 20;
 const CHUNK_DELAY_MS = 20;
+const GATT_TIMEOUT_MS = 6000;
+const BACKOFF_DELAYS_MS = [3000, 6000, 12000, 24000, 30000];
 
-// Status koneksi di memori
+// Status koneksi & auto-reconnect di memori
 let activeDevice = null;
 let activeCharacteristic = null;
+let isConnecting = false;
+let intentionalDisconnect = false;
+let backoffAttempt = 0;
+let reconnectTimer = null;
+let watchAbortController = null;
+let visibilityBound = false;
+let autoConfig = {
+  enabled: false,
+  lastPrinterId: '',
+  lastPrinterName: ''
+};
 const listeners = new Set();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function withTimeout(promise, ms, message) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 function notifyStatus() {
   const status = getPrinterStatus();
@@ -38,6 +67,30 @@ function notifyStatus() {
   });
 }
 
+function clearReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function stopAdvertisementWatch() {
+  if (watchAbortController) {
+    try {
+      watchAbortController.abort();
+    } catch {
+      // abaikan
+    }
+    watchAbortController = null;
+  }
+}
+
+function stopAllReconnectActivity() {
+  clearReconnectTimer();
+  stopAdvertisementWatch();
+  backoffAttempt = 0;
+}
+
 /** Browser mendukung Web Bluetooth? */
 export function isBluetoothSupported() {
   return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
@@ -48,6 +101,8 @@ export function getPrinterStatus() {
   const connected = Boolean(activeDevice?.gatt?.connected && activeCharacteristic);
   return {
     connected,
+    connecting: !connected && isConnecting,
+    id: connected ? activeDevice?.id || '' : '',
     name: connected ? activeDevice?.name || 'Printer Bluetooth' : ''
   };
 }
@@ -60,12 +115,6 @@ export function isPrinterConnected() {
 export function subscribePrinterStatus(cb) {
   listeners.add(cb);
   return () => listeners.delete(cb);
-}
-
-function handleDisconnected(event) {
-  if (event?.target && event.target !== activeDevice) return;
-  activeCharacteristic = null;
-  notifyStatus();
 }
 
 /** Cari karakteristik pertama yang bisa ditulis (write / writeWithoutResponse). */
@@ -92,26 +141,18 @@ async function findWritableCharacteristic(server) {
   return null;
 }
 
-/**
- * Cari printer di sekitar, sambungkan, dan siapkan karakteristik tulis.
- * Harus dipanggil dari aksi pengguna (klik tombol).
- * @returns {Promise<string>} Nama printer
- */
-export async function connectPrinter() {
-  if (!isBluetoothSupported()) {
-    throw new Error('Browser ini belum mendukung printer Bluetooth.');
-  }
-
-  const device = await navigator.bluetooth.requestDevice({
-    acceptAllDevices: true,
-    optionalServices: SERVICE_UUIDS
-  });
-
-  device.addEventListener('gattserverdisconnected', handleDisconnected);
-
-  const server = await device.gatt.connect();
-  const characteristic = await findWritableCharacteristic(server);
-
+/** Sambungkan ke perangkat GATT dengan batas waktu 6 detik dan ambil karakteristik tulis. */
+async function connectGattWithTimeout(device) {
+  const server = await withTimeout(
+    device.gatt.connect(),
+    GATT_TIMEOUT_MS,
+    'Waktu sambung printer habis.'
+  );
+  const characteristic = await withTimeout(
+    findWritableCharacteristic(server),
+    GATT_TIMEOUT_MS,
+    'Printer tidak merespons.'
+  );
   if (!characteristic) {
     try {
       server.disconnect();
@@ -120,15 +161,238 @@ export async function connectPrinter() {
     }
     throw new Error('Perangkat ini bukan printer thermal yang didukung.');
   }
-
-  activeDevice = device;
-  activeCharacteristic = characteristic;
-  notifyStatus();
-  return device.name || 'Printer Bluetooth';
+  return characteristic;
 }
 
-/** Putuskan koneksi printer. */
+function attachDeviceDisconnectListener(device) {
+  if (!device || device.__kokikasirListenerAttached) return;
+  device.addEventListener('gattserverdisconnected', handleDisconnected);
+  device.__kokikasirListenerAttached = true;
+}
+
+/** Cari perangkat yang sudah pernah dipasangkan lewat navigator.bluetooth.getDevices(). */
+async function findRememberedDevice() {
+  if (activeDevice) return activeDevice;
+  if (!isBluetoothSupported() || typeof navigator.bluetooth.getDevices !== 'function') {
+    return null;
+  }
+
+  try {
+    const devices = await navigator.bluetooth.getDevices();
+    if (!Array.isArray(devices) || devices.length === 0) return null;
+
+    if (autoConfig.lastPrinterId) {
+      const byId = devices.find((d) => d.id === autoConfig.lastPrinterId);
+      if (byId) return byId;
+    }
+    if (autoConfig.lastPrinterName) {
+      const byName = devices.find((d) => d.name === autoConfig.lastPrinterName);
+      if (byName) return byName;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function scheduleBackoffReconnect() {
+  if (!autoConfig.enabled || intentionalDisconnect || isPrinterConnected()) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  if (backoffAttempt >= BACKOFF_DELAYS_MS.length) return;
+
+  clearReconnectTimer();
+  const delay = BACKOFF_DELAYS_MS[backoffAttempt];
+  backoffAttempt += 1;
+
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    if (!autoConfig.enabled || intentionalDisconnect || isPrinterConnected()) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+
+    const ok = await tryAutoReconnect();
+    if (!ok && autoConfig.enabled && !intentionalDisconnect && !isPrinterConnected()) {
+      scheduleBackoffReconnect();
+    }
+  }, delay);
+}
+
+async function startWatchOrBackoff(device) {
+  if (!autoConfig.enabled || intentionalDisconnect || isPrinterConnected()) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+
+  if (device && typeof device.watchAdvertisements === 'function') {
+    stopAdvertisementWatch();
+    try {
+      const controller = new AbortController();
+      watchAbortController = controller;
+
+      const onAdv = () => {
+        device.removeEventListener('advertisementreceived', onAdv);
+        stopAdvertisementWatch();
+        tryAutoReconnect();
+      };
+
+      device.addEventListener('advertisementreceived', onAdv, { once: true });
+      await device.watchAdvertisements({ signal: controller.signal });
+      return;
+    } catch {
+      stopAdvertisementWatch();
+    }
+  }
+
+  scheduleBackoffReconnect();
+}
+
+function handleDisconnected(event) {
+  if (event?.target && event.target !== activeDevice) return;
+  activeCharacteristic = null;
+  notifyStatus();
+
+  if (autoConfig.enabled && !intentionalDisconnect && isBluetoothSupported()) {
+    backoffAttempt = 0;
+    startWatchOrBackoff(activeDevice);
+  }
+}
+
+function handleVisibilityChange() {
+  if (typeof document === 'undefined') return;
+  if (document.hidden) {
+    clearReconnectTimer();
+    stopAdvertisementWatch();
+    return;
+  }
+
+  if (autoConfig.enabled && !intentionalDisconnect && !isPrinterConnected() && isBluetoothSupported()) {
+    backoffAttempt = 0;
+    tryAutoReconnect();
+  }
+}
+
+function bindVisibilityListener() {
+  if (visibilityBound || typeof document === 'undefined') return;
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  visibilityBound = true;
+}
+
+function unbindVisibilityListener() {
+  if (!visibilityBound || typeof document === 'undefined') return;
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
+  visibilityBound = false;
+}
+
+/**
+ * Konfigurasi auto-reconnect Bluetooth.
+ * Aktif HANYA bila `enabled === true` (mode printer Bluetooth) dan browser mendukung Web Bluetooth.
+ */
+export function configureAutoReconnect({ enabled = false, lastPrinterId = '', lastPrinterName = '' } = {}) {
+  const canRun = Boolean(enabled) && isBluetoothSupported();
+  autoConfig = {
+    enabled: canRun,
+    lastPrinterId: lastPrinterId || '',
+    lastPrinterName: lastPrinterName || ''
+  };
+
+  if (!canRun) {
+    stopAllReconnectActivity();
+    unbindVisibilityListener();
+    notifyStatus();
+    return;
+  }
+
+  bindVisibilityListener();
+
+  if (!isPrinterConnected() && !intentionalDisconnect && (activeDevice || autoConfig.lastPrinterId || autoConfig.lastPrinterName)) {
+    backoffAttempt = 0;
+    tryAutoReconnect();
+  }
+}
+
+/**
+ * Coba sambung ulang secara senyap ke printer yang diingat (single-flight + timeout 6 detik).
+ * @returns {Promise<boolean>}
+ */
+export async function tryAutoReconnect() {
+  if (!autoConfig.enabled || !isBluetoothSupported()) return false;
+  if (intentionalDisconnect || isConnecting || isPrinterConnected()) return false;
+  if (typeof document !== 'undefined' && document.hidden) return false;
+
+  isConnecting = true;
+  notifyStatus();
+
+  try {
+    const device = await findRememberedDevice();
+    if (!device) {
+      // Tidak ada perangkat yang diingat (mis. browser tidak mendukung getDevices) — berhenti senyap
+      stopAllReconnectActivity();
+      return false;
+    }
+
+    attachDeviceDisconnectListener(device);
+    const characteristic = await connectGattWithTimeout(device);
+
+    activeDevice = device;
+    activeCharacteristic = characteristic;
+    stopAllReconnectActivity();
+    return true;
+  } catch {
+    activeCharacteristic = null;
+    return false;
+  } finally {
+    isConnecting = false;
+    notifyStatus();
+  }
+}
+
+/**
+ * Cari printer di sekitar, sambungkan, dan siapkan karakteristik tulis.
+ * Harus dipanggil dari aksi pengguna (klik tombol).
+ * @returns {Promise<{id: string, name: string}>} Info printer terhubung
+ */
+export async function connectPrinter() {
+  if (!isBluetoothSupported()) {
+    throw new Error('Browser ini belum mendukung printer Bluetooth.');
+  }
+
+  stopAllReconnectActivity();
+  intentionalDisconnect = false;
+
+  const device = await navigator.bluetooth.requestDevice({
+    acceptAllDevices: true,
+    optionalServices: SERVICE_UUIDS
+  });
+
+  attachDeviceDisconnectListener(device);
+
+  isConnecting = true;
+  notifyStatus();
+
+  try {
+    const characteristic = await connectGattWithTimeout(device);
+    activeDevice = device;
+    activeCharacteristic = characteristic;
+
+    const info = {
+      id: device.id || '',
+      name: device.name || 'Printer Bluetooth'
+    };
+
+    autoConfig = {
+      ...autoConfig,
+      lastPrinterId: info.id,
+      lastPrinterName: info.name
+    };
+
+    return info;
+  } finally {
+    isConnecting = false;
+    notifyStatus();
+  }
+}
+
+/** Putuskan koneksi printer secara sengaja (tidak akan menyambung otomatis). */
 export function disconnectPrinter() {
+  intentionalDisconnect = true;
+  stopAllReconnectActivity();
   try {
     if (activeDevice?.gatt?.connected) activeDevice.gatt.disconnect();
   } catch {
@@ -139,22 +403,28 @@ export function disconnectPrinter() {
   notifyStatus();
 }
 
-/** Coba sambung ulang ke printer yang sudah pernah dipilih di sesi ini. */
+/** Coba sambung ulang cepat sebelum mencetak bila koneksi sempat terputus. */
 async function ensureConnected() {
   if (activeDevice && activeCharacteristic && activeDevice.gatt.connected) return true;
-  if (!activeDevice) return false;
+  if (isConnecting) return false;
 
+  const device = await findRememberedDevice();
+  if (!device) return false;
+
+  isConnecting = true;
+  notifyStatus();
   try {
-    const server = await activeDevice.gatt.connect();
-    const characteristic = await findWritableCharacteristic(server);
-    if (!characteristic) return false;
+    attachDeviceDisconnectListener(device);
+    const characteristic = await connectGattWithTimeout(device);
+    activeDevice = device;
     activeCharacteristic = characteristic;
-    notifyStatus();
     return true;
   } catch {
     activeCharacteristic = null;
-    notifyStatus();
     return false;
+  } finally {
+    isConnecting = false;
+    notifyStatus();
   }
 }
 
@@ -276,21 +546,177 @@ class EscPosBuilder {
 }
 
 /**
+ * Muat logo dan ubah ke piksel monokrom 58mm (maks 184x96 px, lebar kelipatan 8).
+ * Dipakai bersama oleh encoder ESC/POS dan pratinjau cetak thermal agar hasilnya 1:1.
+ *
+ * @param {string} logoDataUrl
+ * @param {number} threshold
+ * @returns {Promise<{width: number, height: number, pixels: Uint8Array} | null>}
+ */
+function rasterizeLogoPixels(logoDataUrl, threshold = 165) {
+  return new Promise((resolve, reject) => {
+    if (!logoDataUrl) {
+      resolve(null);
+      return;
+    }
+
+    const cutoff = Number.isFinite(Number(threshold)) ? Number(threshold) : 165;
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+        if (!srcW || !srcH) {
+          resolve(null);
+          return;
+        }
+
+        const scale = Math.min(1, 184 / srcW, 96 / srcH);
+        const scaledW = Math.max(8, Math.round(srcW * scale));
+        const width = Math.max(8, Math.floor(scaledW / 8) * 8);
+        const height = Math.max(1, Math.min(96, Math.round((srcH * width) / srcW)));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const { data } = ctx.getImageData(0, 0, width, height);
+        const pixels = new Uint8Array(width * height);
+
+        for (let i = 0; i < width * height; i += 1) {
+          const px = i * 4;
+          const a = data[px + 3];
+          if (a >= 128) {
+            const lum = 0.299 * data[px] + 0.587 * data[px + 1] + 0.114 * data[px + 2];
+            if (lum < cutoff) pixels[i] = 1;
+          }
+        }
+
+        resolve({ width, height, pixels });
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = (err) => reject(err);
+    img.src = logoDataUrl;
+  });
+}
+
+/**
+ * Konversi logo toko (data URL) menjadi raster bit image ESC/POS (GS v 0) untuk kertas 58mm.
+ * Piksel transparan (alpha < 128) selalu dicetak putih (0) agar logo tanpa latar tidak menghitam.
+ *
+ * @param {string} logoDataUrl
+ * @param {number} threshold
+ * @returns {Promise<Uint8Array>}
+ */
+export async function encodeLogoToEscPos(logoDataUrl, threshold = 165) {
+  const raster = await rasterizeLogoPixels(logoDataUrl, threshold);
+  if (!raster) return new Uint8Array(0);
+
+  const { width, height, pixels } = raster;
+  const widthBytes = width / 8;
+  const xL = widthBytes & 0xff;
+  const xH = (widthBytes >> 8) & 0xff;
+  const yL = height & 0xff;
+  const yH = (height >> 8) & 0xff;
+
+  const out = new Uint8Array(8 + widthBytes * height);
+  // GS v 0 (raster bit image, normal mode m=0)
+  out[0] = 0x1d;
+  out[1] = 0x76;
+  out[2] = 0x30;
+  out[3] = 0x00;
+  out[4] = xL;
+  out[5] = xH;
+  out[6] = yL;
+  out[7] = yH;
+
+  let offset = 8;
+  for (let y = 0; y < height; y += 1) {
+    for (let byteIdx = 0; byteIdx < widthBytes; byteIdx += 1) {
+      let byte = 0;
+      for (let bit = 0; bit < 8; bit += 1) {
+        const x = byteIdx * 8 + bit;
+        if (pixels[y * width + x]) {
+          byte |= 1 << (7 - bit);
+        }
+      }
+      out[offset] = byte;
+      offset += 1;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Render pratinjau cetak thermal hitam-putih (#111111 di atas #FFFFFF) 1:1 dengan hasil ESC/POS.
+ *
+ * @param {string} logoDataUrl
+ * @param {number} threshold
+ * @returns {Promise<string>} data URL PNG
+ */
+export async function renderLogoThermalPreview(logoDataUrl, threshold = 165) {
+  const raster = await rasterizeLogoPixels(logoDataUrl, threshold);
+  if (!raster) return '';
+
+  const { width, height, pixels } = raster;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  const imgData = ctx.createImageData(width, height);
+  const out = imgData.data;
+
+  for (let i = 0; i < pixels.length; i += 1) {
+    const px = i * 4;
+    const v = pixels[i] ? 17 : 255; // #111111 vs #FFFFFF
+    out[px] = v;
+    out[px + 1] = v;
+    out[px + 2] = v;
+    out[px + 3] = 255;
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
+/**
  * Susun struk ESC/POS untuk kertas thermal 58mm (32 karakter per baris).
  * @param {object} order
  * @param {object} storeSettings
- * @returns {Uint8Array}
+ * @returns {Promise<Uint8Array>}
  */
-export function buildReceiptEscPos(order, storeSettings = {}) {
+export async function buildReceiptEscPos(order, storeSettings = {}) {
   const b = new EscPosBuilder();
   const items = Array.isArray(order?.items) ? order.items : [];
   const time = order?.paidAt || order?.createdAt || getWIBTimeString();
   const dateText = formatDateToDDMMYYYY(order?.date || getLocalDate());
 
   b.init();
+  b.align(1);
+
+  // Logo toko kustom (raster bitmap GS v 0) bila tersedia
+  if (storeSettings?.logo) {
+    try {
+      const logoBytes = await encodeLogoToEscPos(
+        storeSettings.logo,
+        storeSettings?.logoThreshold ?? 165
+      );
+      if (logoBytes && logoBytes.length > 0) {
+        b.raw(...logoBytes).feed(1);
+      }
+    } catch {
+      // Abaikan bila gagal decode logo agar struk teks tetap tercetak
+    }
+  }
 
   // Header toko
-  b.align(1).bold(true);
+  b.bold(true);
   wrapText((storeSettings?.name || 'KokiKasir').toUpperCase()).forEach((l) => b.line(l));
   b.bold(false);
   if (storeSettings?.phone) wrapText(storeSettings.phone).forEach((l) => b.line(l));
@@ -342,7 +768,8 @@ export function buildReceiptEscPos(order, storeSettings = {}) {
 export async function printReceipt(order, storeSettings = {}) {
   const ready = await ensureConnected();
   if (!ready) throw new Error('Printer belum terhubung.');
-  await sendBytes(buildReceiptEscPos(order, storeSettings));
+  const bytes = await buildReceiptEscPos(order, storeSettings);
+  await sendBytes(bytes);
 }
 
 /** Cetak struk contoh untuk uji koneksi. */

@@ -2,7 +2,14 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import Logo from '../components/Logo';
 import QrisStatusBadge from '../components/QrisStatusBadge';
-import { isPrinterConnected, printReceipt } from '../utils/bluetoothPrinter';
+import {
+  isBluetoothSupported,
+  isPrinterConnected,
+  getPrinterStatus,
+  subscribePrinterStatus,
+  connectPrinter,
+  printReceipt
+} from '../utils/bluetoothPrinter';
 import { generateDynamicQrisPayload, renderQrisToDataUrl } from '../utils/qrisHelper';
 import { logError } from '../utils/errorLogger';
 import {
@@ -32,7 +39,10 @@ import {
   Calendar,
   ChevronRight,
   ChevronDown,
-  Info
+  Info,
+  Pencil,
+  RotateCcw,
+  Bluetooth
 } from 'lucide-react';
 
 export default function DashboardPage() {
@@ -45,7 +55,11 @@ export default function DashboardPage() {
     saveQrisFromFile,
     clearQris,
     qrisDecoding,
-    storeSettings
+    storeSettings,
+    setStoreSettings,
+    updatePaidOrderPayment,
+    reopenPaidOrder,
+    deletePaidOrder
   } = useApp();
   const [activeTab, setActiveTab] = useState('unpaid'); // 'unpaid' | 'history'
 
@@ -57,7 +71,74 @@ export default function DashboardPage() {
   const [cashGiven, setCashGiven] = useState('');
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   const [completedOrder, setCompletedOrder] = useState(null);
+  const [silentPrintOrder, setSilentPrintOrder] = useState(null);
   const [printNotice, setPrintNotice] = useState('');
+
+  // Status printer Bluetooth untuk tombol sambung cepat 1-tap di Dashboard
+  const [printerStatus, setPrinterStatus] = useState(() => getPrinterStatus());
+  useEffect(() => subscribePrinterStatus(setPrinterStatus), []);
+
+  const handleQuickConnectPrinter = async () => {
+    try {
+      const { id, name } = await connectPrinter();
+      setStoreSettings(prev => ({ ...prev, lastPrinterId: id, lastPrinterName: name }));
+    } catch {
+      // Dibatalkan pengguna atau gagal — tidak mengganggu alur kasir
+    }
+  };
+
+  // Modal Koreksi Transaksi PAID
+  const [correctingOrder, setCorrectingOrder] = useState(null);
+  const [correctMethod, setCorrectMethod] = useState('QRIS');
+  const [correctCash, setCorrectCash] = useState('');
+  const [correctActionStep, setCorrectActionStep] = useState(null); // null | 'reopen' | 'delete'
+
+  const openCorrectionModal = (order) => {
+    setCorrectingOrder(order);
+    const currentMethod = String(order.paymentMethod || 'TUNAI').toUpperCase() === 'QRIS' ? 'QRIS' : 'TUNAI';
+    setCorrectMethod(currentMethod);
+    setCorrectCash(
+      currentMethod === 'TUNAI'
+        ? String(order.cashGiven ?? order.total ?? '')
+        : String(order.total ?? '')
+    );
+    setCorrectActionStep(null);
+  };
+
+  const closeCorrectionModal = () => {
+    setCorrectingOrder(null);
+    setCorrectActionStep(null);
+  };
+
+  const handleSavePaymentCorrection = () => {
+    if (!correctingOrder) return;
+    if (correctMethod === 'TUNAI') {
+      const parsedCash = parseInt(correctCash, 10);
+      const finalCash = Number.isFinite(parsedCash) && parsedCash >= correctingOrder.total
+        ? parsedCash
+        : correctingOrder.total;
+      updatePaidOrderPayment(correctingOrder.id, {
+        paymentMethod: 'TUNAI',
+        cashReceived: finalCash,
+        change: Math.max(0, finalCash - correctingOrder.total)
+      });
+    } else {
+      updatePaidOrderPayment(correctingOrder.id, { paymentMethod: 'QRIS' });
+    }
+    closeCorrectionModal();
+  };
+
+  const handleConfirmReopenPaid = () => {
+    if (!correctingOrder) return;
+    reopenPaidOrder(correctingOrder.id);
+    closeCorrectionModal();
+  };
+
+  const handleConfirmDeletePaid = () => {
+    if (!correctingOrder) return;
+    deletePaidOrder(correctingOrder.id);
+    closeCorrectionModal();
+  };
 
   // Accordion state untuk Tab Riwayat Lunas (PAID)
   // Default: Hari ini otomatis terbuka, tanggal sebelumnya tertutup
@@ -147,7 +228,9 @@ export default function DashboardPage() {
     order.items.forEach(item => {
       itemMap[item.id] = {
         quantity: item.quantity,
-        notes: item.notes || ''
+        notes: item.notes || '',
+        name: item.name,
+        price: item.price
       };
     });
 
@@ -171,37 +254,67 @@ export default function DashboardPage() {
   };
 
   // Cetak lewat browser dengan CSS struk 58mm (aktif hanya selama proses cetak)
-  const printViaBrowser = () => {
+  const printViaBrowser = (onDone) => {
     document.body.classList.add('receipt-printing');
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       document.body.classList.remove('receipt-printing');
       window.removeEventListener('afterprint', cleanup);
+      if (typeof onDone === 'function') onDone();
     };
     window.addEventListener('afterprint', cleanup);
     window.print();
   };
 
+  // Trigger window.print() setelah elemen #receipt-print off-screen ter-render (Auto-Print mode browser)
+  useEffect(() => {
+    if (!silentPrintOrder) return;
+    const rafId = requestAnimationFrame(() => {
+      printViaBrowser(() => setSilentPrintOrder(null));
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [silentPrintOrder]);
+
   // Handler terpadu cetak nota berdasarkan mode printer di Pengaturan
-  const handlePrintReceipt = async (order) => {
+  const handlePrintReceipt = async (order, { isAutoPrint = false } = {}) => {
     if (!order) return;
     setPrintNotice('');
 
     if (storeSettings?.printerMode === 'bluetooth') {
       if (!isPrinterConnected()) {
-        setPrintNotice('Printer Bluetooth belum terhubung. Mencetak lewat browser. Hubungkan printer di menu Pengaturan.');
-        printViaBrowser();
+        if (isAutoPrint) {
+          setCompletedOrder(order);
+          setPrintNotice('Printer Bluetooth belum terhubung. Silakan cetak manual atau hubungkan printer di menu Pengaturan.');
+          setShowReceiptModal(true);
+        } else {
+          setPrintNotice('Printer Bluetooth belum terhubung. Mencetak lewat browser. Hubungkan printer di menu Pengaturan.');
+          printViaBrowser();
+        }
         return;
       }
       try {
         await printReceipt(order, storeSettings);
       } catch {
-        setPrintNotice('Printer Bluetooth tidak merespons. Mencetak lewat browser.');
-        printViaBrowser();
+        if (isAutoPrint) {
+          setCompletedOrder(order);
+          setPrintNotice('Printer Bluetooth tidak merespons. Silakan cetak manual atau periksa koneksi printer.');
+          setShowReceiptModal(true);
+        } else {
+          setPrintNotice('Printer Bluetooth tidak merespons. Mencetak lewat browser.');
+          printViaBrowser();
+        }
       }
       return;
     }
 
-    // Mode 'browser' dan 'none' (cetak manual) memakai cetak browser
+    // Mode 'browser' (Auto-Print tanpa modal) vs cetak manual dari modal
+    if (isAutoPrint) {
+      setSilentPrintOrder(order);
+      return;
+    }
+
     printViaBrowser();
   };
 
@@ -223,15 +336,21 @@ export default function DashboardPage() {
     };
 
     setOrders(prev => prev.map(o => o.id === selectedOrder.id ? paidRecord : o));
-    setCompletedOrder(paidRecord);
     setShowPayModal(false);
     setSelectedOrder(null);
     setPrintNotice('');
-    setShowReceiptModal(true);
 
-    // Cetak otomatis sekali setelah bayar (tidak pernah aktif pada mode "Tanpa Printer")
-    if (storeSettings?.autoPrint && storeSettings?.printerMode && storeSettings.printerMode !== 'none') {
-      setTimeout(() => handlePrintReceipt(paidRecord), 400);
+    const shouldAutoPrint = Boolean(
+      storeSettings?.autoPrint && storeSettings?.printerMode && storeSettings.printerMode !== 'none'
+    );
+
+    if (shouldAutoPrint) {
+      // Lewati modal Struk Digital dan langsung cetak satu kali
+      setShowReceiptModal(false);
+      handlePrintReceipt(paidRecord, { isAutoPrint: true });
+    } else {
+      setCompletedOrder(paidRecord);
+      setShowReceiptModal(true);
     }
   };
 
@@ -280,37 +399,51 @@ export default function DashboardPage() {
 
   return (
     <div className="space-y-6">
-      {/* 2-Tab Navigation (UNPAID vs HISTORY PAID) */}
-      <div className="flex bg-white/90 p-1.5 rounded-2xl border border-emerald-100 shadow-xs max-w-md">
-        <button
-          onClick={() => setActiveTab('unpaid')}
-          className={`flex-1 py-2.5 px-3 sm:px-4 rounded-xl font-bold text-xs sm:text-sm transition-all duration-200 flex items-center justify-center gap-2 ${activeTab === 'unpaid'
-            ? 'bg-emerald-500 text-white shadow-sm shadow-emerald-500/25'
-            : 'text-emerald-900/70 hover:bg-emerald-50'
-            }`}
-        >
-          <span>Tagihan Terbuka</span>
-          {unpaidOrders.length > 0 && (
-            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${activeTab === 'unpaid' ? 'bg-white text-emerald-700' : 'bg-amber-100 text-amber-800'
-              }`}>
-              {unpaidOrders.length}
-            </span>
-          )}
-        </button>
+      {/* 2-Tab Navigation (UNPAID vs HISTORY PAID) + One-Tap Bluetooth Reconnect */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex bg-white/90 p-1.5 rounded-2xl border border-emerald-100 shadow-xs max-w-md w-full sm:w-auto flex-1">
+          <button
+            onClick={() => setActiveTab('unpaid')}
+            className={`flex-1 py-2.5 px-3 sm:px-4 rounded-xl font-bold text-xs sm:text-sm transition-all duration-200 flex items-center justify-center gap-2 ${activeTab === 'unpaid'
+              ? 'bg-emerald-500 text-white shadow-sm shadow-emerald-500/25'
+              : 'text-emerald-900/70 hover:bg-emerald-50'
+              }`}
+          >
+            <span>Tagihan Terbuka</span>
+            {unpaidOrders.length > 0 && (
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${activeTab === 'unpaid' ? 'bg-white text-emerald-700' : 'bg-amber-100 text-amber-800'
+                }`}>
+                {unpaidOrders.length}
+              </span>
+            )}
+          </button>
 
-        <button
-          onClick={() => setActiveTab('history')}
-          className={`flex-1 py-2.5 px-3 sm:px-4 rounded-xl font-bold text-xs sm:text-sm transition-all duration-200 flex items-center justify-center gap-2 ${activeTab === 'history'
-            ? 'bg-emerald-500 text-white shadow-sm shadow-emerald-500/25'
-            : 'text-emerald-900/70 hover:bg-emerald-50'
-            }`}
-        >
-          <span>Riwayat Lunas</span>
-          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${activeTab === 'history' ? 'bg-white text-emerald-700' : 'bg-emerald-100 text-emerald-800'
-            }`}>
-            {paidOrders.length}
-          </span>
-        </button>
+          <button
+            onClick={() => setActiveTab('history')}
+            className={`flex-1 py-2.5 px-3 sm:px-4 rounded-xl font-bold text-xs sm:text-sm transition-all duration-200 flex items-center justify-center gap-2 ${activeTab === 'history'
+              ? 'bg-emerald-500 text-white shadow-sm shadow-emerald-500/25'
+              : 'text-emerald-900/70 hover:bg-emerald-50'
+              }`}
+          >
+            <span>Riwayat Lunas</span>
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${activeTab === 'history' ? 'bg-white text-emerald-700' : 'bg-emerald-100 text-emerald-800'
+              }`}>
+              {paidOrders.length}
+            </span>
+          </button>
+        </div>
+
+        {/* Tombol 1-tap Sambungkan Printer (hanya saat mode Bluetooth dan belum terhubung) */}
+        {storeSettings?.printerMode === 'bluetooth' && isBluetoothSupported() && !printerStatus.connected && !printerStatus.connecting && (
+          <button
+            type="button"
+            onClick={handleQuickConnectPrinter}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white hover:bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-extrabold shadow-xs active:scale-95 transition-all"
+          >
+            <Bluetooth className="w-3.5 h-3.5 text-emerald-600" />
+            <span>Sambungkan Printer</span>
+          </button>
+        )}
       </div>
 
       {/* Tab 1: UNPAID Orders Grouped by Date */}
@@ -517,13 +650,26 @@ export default function DashboardPage() {
                               </div>
                             </div>
 
-                            <div className="text-right flex-shrink-0">
+                            <div className="text-right flex-shrink-0 flex flex-col items-end gap-1">
                               <div className="font-extrabold text-emerald-700 text-sm">
                                 Rp {order.total.toLocaleString('id-ID')}
                               </div>
-                              <span className="text-[10px] text-emerald-600 font-bold group-hover:underline">
-                                Lihat Struk
-                              </span>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openCorrectionModal(order);
+                                  }}
+                                  className="px-2 py-0.5 rounded-lg bg-white hover:bg-amber-50 border border-stone-200 hover:border-amber-300 text-[10px] font-bold text-stone-600 hover:text-amber-800 inline-flex items-center gap-1 transition-colors"
+                                >
+                                  <Pencil className="w-2.5 h-2.5" />
+                                  <span>Koreksi</span>
+                                </button>
+                                <span className="text-[10px] text-emerald-600 font-bold group-hover:underline">
+                                  Lihat Struk
+                                </span>
+                              </div>
                             </div>
                           </div>
                         ))}
@@ -935,13 +1081,11 @@ export default function DashboardPage() {
               <div className="text-center pb-2 border-b border-dashed border-stone-300">
                 <div className="flex justify-center mb-1.5">
                   {storeSettings?.logo ? (
-                    <div className="w-12 h-12 rounded-xl overflow-hidden bg-white border border-stone-200 p-0.5 shadow-xs">
-                      <img
-                        src={storeSettings.logo}
-                        alt="Logo Toko"
-                        className="w-full h-full object-contain"
-                      />
-                    </div>
+                    <img
+                      src={storeSettings.logo}
+                      alt="Logo Toko"
+                      className="max-h-14 max-w-[140px] mx-auto bg-transparent border-0 rounded-none shadow-none p-0 object-contain mix-blend-multiply"
+                    />
                   ) : (
                     <Logo size="sm" showText={false} />
                   )}
@@ -1031,14 +1175,244 @@ export default function DashboardPage() {
                 onClick={() => {
                   setShowReceiptModal(false);
                   setPrintNotice('');
-                  setDraftOrder({ customerName: '', orderType: 'Makan Sini', items: {}, editingOrderId: null });
-                  setActiveNav('home');
                 }}
                 className="flex-1 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-extrabold text-xs shadow-md shadow-emerald-500/25 flex items-center justify-center gap-1.5"
               >
-                <PlusCircle className="w-4 h-4" />
-                <span>Transaksi Baru</span>
+                <CheckCircle className="w-4 h-4" />
+                <span>Selesai</span>
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL KOREKSI TRANSAKSI (PAID) */}
+      {correctingOrder && (
+        <div className="fixed inset-0 z-50 bg-stone-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-emerald-100 animate-fade-in space-y-5">
+            {/* Header */}
+            <div className="flex items-center justify-between pb-3 border-b border-emerald-100">
+              <div>
+                <h3 className="text-lg font-black text-emerald-950">Koreksi Transaksi</h3>
+                <p className="text-xs text-stone-500">
+                  <strong className="text-emerald-900">{correctingOrder.customerName}</strong> • Rp {correctingOrder.total.toLocaleString('id-ID')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeCorrectionModal}
+                className="w-8 h-8 rounded-full bg-stone-100 text-stone-500 flex items-center justify-center hover:bg-stone-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* 1. Ubah Metode Pembayaran */}
+            <div className="space-y-3 p-4 rounded-2xl bg-emerald-50/50 border border-emerald-100">
+              <div className="text-xs font-extrabold text-emerald-950">1. Ubah Metode Pembayaran</div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCorrectMethod('QRIS')}
+                  className={`py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 border transition-all ${
+                    correctMethod === 'QRIS'
+                      ? 'bg-emerald-500 text-white border-emerald-500 shadow-xs'
+                      : 'bg-white text-emerald-900 border-emerald-200 hover:bg-emerald-50'
+                  }`}
+                >
+                  <CreditCard className="w-3.5 h-3.5" />
+                  <span>QRIS</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCorrectMethod('TUNAI');
+                    if (!correctCash) setCorrectCash(String(correctingOrder.total));
+                  }}
+                  className={`py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 border transition-all ${
+                    correctMethod === 'TUNAI'
+                      ? 'bg-emerald-500 text-white border-emerald-500 shadow-xs'
+                      : 'bg-white text-emerald-900 border-emerald-200 hover:bg-emerald-50'
+                  }`}
+                >
+                  <Banknote className="w-3.5 h-3.5" />
+                  <span>Tunai</span>
+                </button>
+              </div>
+
+              {correctMethod === 'TUNAI' && (
+                <div>
+                  <label className="block text-[11px] font-bold text-emerald-900 mb-1">
+                    Uang Diterima (opsional)
+                  </label>
+                  <input
+                    type="number"
+                    value={correctCash}
+                    onChange={(e) => setCorrectCash(e.target.value)}
+                    placeholder={String(correctingOrder.total)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-white border border-emerald-200 text-sm font-bold text-emerald-950 focus:outline-none focus:ring-2 focus:ring-emerald-400"
+                  />
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={handleSavePaymentCorrection}
+                className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-extrabold text-xs shadow-sm shadow-emerald-500/20 active:scale-95 transition-all"
+              >
+                Simpan Perubahan
+              </button>
+            </div>
+
+            {/* 2. Kembalikan ke Belum Lunas */}
+            <div className="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 space-y-2.5">
+              {correctActionStep === 'reopen' ? (
+                <>
+                  <p className="text-xs font-semibold text-stone-700 leading-relaxed">
+                    Tagihan <strong>{correctingOrder.customerName}</strong> akan dipindahkan kembali ke tab <strong>Tagihan Terbuka</strong>. Lanjutkan?
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCorrectActionStep(null)}
+                      className="py-2 rounded-xl bg-white border border-stone-200 text-stone-700 font-bold text-xs"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmReopenPaid}
+                      className="py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-extrabold text-xs"
+                    >
+                      Ya, Kembalikan
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setCorrectActionStep('reopen')}
+                  className="w-full py-2 rounded-xl bg-white hover:bg-stone-100 border border-stone-200 text-stone-800 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Kembalikan ke Belum Lunas</span>
+                </button>
+              )}
+            </div>
+
+            {/* 3. Hapus Transaksi */}
+            <div className="p-3.5 rounded-2xl bg-rose-50/70 border border-rose-200 space-y-2.5">
+              {correctActionStep === 'delete' ? (
+                <>
+                  <p className="text-xs font-semibold text-rose-900 leading-relaxed">
+                    Transaksi ini akan dihapus permanen dari riwayat dan laporan penjualan. Lanjutkan?
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCorrectActionStep(null)}
+                      className="py-2 rounded-xl bg-white border border-stone-200 text-stone-700 font-bold text-xs"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmDeletePaid}
+                      className="py-2 rounded-xl bg-rose-500 hover:bg-rose-600 text-white font-extrabold text-xs shadow-sm shadow-rose-500/25"
+                    >
+                      Ya, Hapus
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setCorrectActionStep('delete')}
+                  className="w-full py-2 rounded-xl bg-rose-500 hover:bg-rose-600 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-sm shadow-rose-500/20 transition-all"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Hapus Transaksi</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* OFF-SCREEN STRUK 58MM (Khusus Auto-Print mode browser tanpa membuka modal) */}
+      {!showReceiptModal && silentPrintOrder && (
+        <div className="fixed -left-[9999px] top-0 w-[58mm] pointer-events-none print:static">
+          <div id="receipt-print" className="p-4 bg-white font-mono text-xs text-stone-800 space-y-3">
+            <div className="text-center pb-2 border-b border-dashed border-stone-300">
+              <div className="flex justify-center mb-1.5">
+                {storeSettings?.logo ? (
+                  <img
+                    src={storeSettings.logo}
+                    alt="Logo Toko"
+                    className="max-h-14 max-w-[140px] mx-auto bg-transparent border-0 rounded-none shadow-none p-0 object-contain mix-blend-multiply"
+                  />
+                ) : (
+                  <Logo size="sm" showText={false} />
+                )}
+              </div>
+              <h4 className="font-extrabold text-sm text-stone-900 tracking-tight uppercase">
+                {storeSettings?.name || 'KokiKasir'}
+              </h4>
+              {storeSettings?.phone && (
+                <p className="text-[10px] text-stone-600 font-semibold">{storeSettings.phone}</p>
+              )}
+              {storeSettings?.hours && (
+                <p className="text-[9px] text-stone-400">{storeSettings.hours}</p>
+              )}
+              <div className="text-[10px] text-stone-400 mt-1">
+                {silentPrintOrder.id} • {formatDateToDDMMYYYY(silentPrintOrder.date)} {silentPrintOrder.paidAt || silentPrintOrder.createdAt}
+              </div>
+            </div>
+
+            <div className="text-[11px] pb-2 border-b border-dashed border-stone-300">
+              <div>Pelanggan: <span className="font-bold">{silentPrintOrder.customerName}</span></div>
+              <div>Tipe: <span className="font-bold">{silentPrintOrder.orderType}</span></div>
+            </div>
+
+            <div className="space-y-1.5 pb-2 border-b border-dashed border-stone-300 text-[11px]">
+              {silentPrintOrder.items.map((it, idx) => (
+                <div key={idx}>
+                  <div className="flex justify-between">
+                    <span>{it.quantity}x {it.name}</span>
+                    <span>Rp {it.subtotal.toLocaleString('id-ID')}</span>
+                  </div>
+                  {it.notes && (
+                    <div className="text-[9px] text-stone-500 italic">*{it.notes}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="space-y-1 text-[11px] pt-1">
+              <div className="flex justify-between font-bold text-stone-900 text-xs">
+                <span>TOTAL</span>
+                <span>Rp {silentPrintOrder.total.toLocaleString('id-ID')}</span>
+              </div>
+              <div className="flex justify-between text-stone-600">
+                <span>Metode</span>
+                <span>{silentPrintOrder.paymentMethod}</span>
+              </div>
+              {silentPrintOrder.paymentMethod === 'TUNAI' && (
+                <>
+                  <div className="flex justify-between text-stone-600">
+                    <span>Tunai Diterima</span>
+                    <span>Rp {silentPrintOrder.cashGiven?.toLocaleString('id-ID')}</span>
+                  </div>
+                  <div className="flex justify-between text-stone-600">
+                    <span>Kembalian</span>
+                    <span>Rp {silentPrintOrder.change?.toLocaleString('id-ID')}</span>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="text-center pt-2 text-[10px] text-stone-500 border-t border-dashed border-stone-300 leading-tight">
+              {storeSettings?.bio || 'Terima kasih atas kunjungannya!\nSemoga menikmati hidangan koki kami.'}
             </div>
           </div>
         </div>

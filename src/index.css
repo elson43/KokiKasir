@@ -95,6 +95,22 @@
     font-size: 10px !important;
   }
 
+  body.receipt-printing #receipt-print img {
+    display: block !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    margin: 0 auto !important;
+    border: none !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    padding: 0 !important;
+    max-width: 38mm !important;
+    max-height: 22mm !important;
+    object-fit: contain !important;
+    mix-blend-mode: multiply !important;
+  }
+
   @page {
     margin: 0;
   }

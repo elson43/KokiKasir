@@ -5,7 +5,7 @@
   "display": "standalone",
   "background_color": "#ecfdf5",
   "theme_color": "#10b981",
-  "description": "Aplikasi Point of Sales (POS) PWA offline-first khusus koki merangkap kasir.",
+  "description": "KokiKasir - Cook More, Worry Less",
   "icons": [
     {
       "src": "/logo.svg",

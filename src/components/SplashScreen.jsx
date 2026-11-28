@@ -54,8 +54,8 @@ export default function SplashScreen({ onFinish }) {
         </h1>
 
         {/* Tagline / Subtitle */}
-        <p className="text-emerald-700 font-medium text-sm md:text-base max-w-xs mb-8">
-          Aplikasi Kasir Minimalis & Cepat, Dirancang Khusus untuk Dapur Koki.
+        <p className="text-emerald-700/90 font-semibold text-sm md:text-base tracking-wide max-w-xs mb-8">
+          Cook More, Worry Less
         </p>
 
         {/* Playful Loading Dots */}
@@ -72,9 +72,14 @@ export default function SplashScreen({ onFinish }) {
         </div>
       </div>
 
-      {/* Bottom Footer Info */}
-      <div className="absolute bottom-6 text-xs text-emerald-600/70 font-medium">
-        Jade Minimalist POS • v1.0
+      {/* Bottom Developer Credit */}
+      <div className="absolute bottom-6 flex flex-col items-center gap-0.5 text-center animate-fade-in">
+        <span className="text-[10px] uppercase tracking-[0.2em] text-emerald-700/60 font-medium">
+          DEVELOPED BY
+        </span>
+        <span className="text-xs font-medium tracking-wide text-emerald-900/80">
+          Elson Silverone
+        </span>
       </div>
     </div>
   );

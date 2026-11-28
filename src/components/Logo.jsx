@@ -85,8 +85,8 @@ export default function Logo({ size = 'md', showText = true, className = '' }) {
             </span>
             <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse ml-0.5"></span>
           </div>
-          <span className={`${dimensions.sub} text-emerald-700/80 font-semibold tracking-wide uppercase`}>
-            POS Ramah Koki
+          <span className="text-[11px] sm:text-xs text-emerald-700/80 font-semibold tracking-wide whitespace-nowrap">
+            Personal Kitchen POS
           </span>
         </div>
       )}

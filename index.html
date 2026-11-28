@@ -5,7 +5,7 @@
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="theme-color" content="#ecfdf5" />
-    <meta name="description" content="KokiKasir - Aplikasi Kasir Ramah Koki (PWA Offline-First)" />
+    <meta name="description" content="KokiKasir - Cook More, Worry Less" />
     
     <!-- PWA Settings -->
     <link rel="manifest" href="/manifest.json" />
@@ -18,18 +18,55 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
-    <title>KokiKasir - POS Ramah Koki</title>
+    <title>KokiKasir - Cook More, Worry Less</title>
   </head>
   <body class="bg-emerald-50 text-emerald-950 font-sans antialiased select-none overscroll-none min-h-screen">
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
     <script>
-      // Register service worker for PWA offline capabilities
+      // Register service worker with smooth, non-disruptive update detection
       if ('serviceWorker' in navigator) {
-        window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/sw.js').catch(err => {
-            console.log('SW registration skipped:', err);
+        let swRefreshing = false;
+
+        const notifyUpdateAvailable = (waitingWorker) => {
+          if (!waitingWorker) return;
+          window.__KOKIKASIR_SW_WAITING = waitingWorker;
+          window.dispatchEvent(new CustomEvent('kokikasir-sw-update'));
+        };
+
+        window.__KOKIKASIR_APPLY_SW_UPDATE = () => {
+          const waiting = window.__KOKIKASIR_SW_WAITING;
+          if (!waiting) {
+            window.location.reload();
+            return;
+          }
+          navigator.serviceWorker.addEventListener('controllerchange', () => {
+            if (swRefreshing) return;
+            swRefreshing = true;
+            window.location.reload();
           });
+          waiting.postMessage({ type: 'SKIP_WAITING' });
+        };
+
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('/sw.js')
+            .then((registration) => {
+              if (registration.waiting) {
+                notifyUpdateAvailable(registration.waiting);
+              }
+              registration.addEventListener('updatefound', () => {
+                const newWorker = registration.installing;
+                if (!newWorker) return;
+                newWorker.addEventListener('statechange', () => {
+                  if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                    notifyUpdateAvailable(registration.waiting || newWorker);
+                  }
+                });
+              });
+            })
+            .catch(() => {
+              // Abaikan jika browser membatasi service worker
+            });
         });
       }
     </script>

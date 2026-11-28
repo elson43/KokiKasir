@@ -254,3 +254,39 @@ export const formatWIBDateTime = (d) => {
 
   return `${pick('day')} ${month} ${pick('year')}, ${pick('hour')}:${pick('minute')} WIB`;
 };
+
+
+/**
+ * Mengambil transaksi PAID yang lebih tua dari N hari (default 150 hari / 5 bulan) berdasarkan WIB.
+ * Tidak pernah mengembalikan transaksi UNPAID.
+ *
+ * @param {Array} ordersList
+ * @param {number} days
+ * @returns {Array}
+ */
+export const getOldPaidOrders = (ordersList = [], days = 150) => {
+  if (!Array.isArray(ordersList) || ordersList.length === 0) return [];
+  const todayStr = getLocalDate();
+  const cutoffStr = getDateNDaysAgo(days);
+  if (!cutoffStr) return [];
+
+  return ordersList.filter((order) => {
+    if (!order || order.status !== 'PAID') return false;
+    const normalized = normalizeDateStr(order.date || todayStr);
+    return normalized < cutoffStr;
+  });
+};
+
+/**
+ * Mengecek apakah waktu backup terakhir sudah melewati batas N hari (default 7 hari).
+ *
+ * @param {string|null} isoTimestamp
+ * @param {number} days
+ * @returns {boolean}
+ */
+export const isBackupOverdue = (isoTimestamp, days = 7) => {
+  if (!isoTimestamp) return false;
+  const date = new Date(isoTimestamp);
+  if (isNaN(date.getTime())) return false;
+  return Date.now() - date.getTime() > days * 24 * 60 * 60 * 1000;
+};

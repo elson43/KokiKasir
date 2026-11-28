@@ -10,16 +10,68 @@ import {
   Minus, 
   Receipt, 
   AlertCircle,
-  MessageSquare
+  Trash2,
+  AlertTriangle
 } from 'lucide-react';
 
 export default function HomePage() {
-  const { menuItems, setOrders, draftOrder, setDraftOrder, setActiveNav } = useApp();
+  const { menuItems, orders, setOrders, draftOrder, setDraftOrder, setActiveNav } = useApp();
   const [selectedCategory, setSelectedCategory] = useState('Semua');
   const [errorMsg, setErrorMsg] = useState('');
+  const [showCancelBillConfirm, setShowCancelBillConfirm] = useState(false);
 
   // Categories
   const categories = ['Semua', 'Makanan', 'Minuman', 'Snack'];
+
+  // Cari order asli jika sedang mode edit tagihan terbuka
+  const editingOrder = draftOrder.editingOrderId
+    ? orders.find(o => o.id === draftOrder.editingOrderId)
+    : null;
+
+  // Resolusi metadata item (mempertahankan nama & harga asli saat mode edit)
+  const getDraftItemMeta = (itemId, itemData = {}) => {
+    const product = menuItems.find(m => m.id === itemId);
+    const originalItem = editingOrder?.items?.find(i => i.id === itemId);
+    const name = originalItem?.name || itemData?.name || product?.name || 'Item';
+    const price =
+      draftOrder.editingOrderId && (originalItem?.price != null || itemData?.price != null)
+        ? (originalItem?.price ?? itemData?.price)
+        : (product?.price ?? itemData?.price ?? 0);
+
+    let statusLabel = null;
+    let canIncrement = true;
+    if (!product) {
+      statusLabel = 'Menu lama';
+      canIncrement = false;
+    } else if (product.status === 'Habis') {
+      statusLabel = 'Habis';
+      canIncrement = false;
+    } else if (product.status === 'Sembunyikan') {
+      statusLabel = 'Disembunyikan';
+      canIncrement = true;
+    }
+
+    return {
+      product,
+      name,
+      price,
+      statusLabel,
+      canIncrement,
+      isUnavailableInCatalog: !product || product.status === 'Habis' || product.status === 'Sembunyikan'
+    };
+  };
+
+  // Item lama pada tagihan yang status menunya kini Habis, Sembunyikan, atau sudah dihapus
+  const lockedEditItems = draftOrder.editingOrderId
+    ? Object.entries(draftOrder.items)
+        .filter(([, data]) => (data?.quantity || 0) > 0)
+        .map(([itemId, data]) => ({
+          itemId,
+          data,
+          meta: getDraftItemMeta(itemId, data)
+        }))
+        .filter(({ meta }) => meta.isUnavailableInCatalog)
+    : [];
 
   // Filter menus: exclude 'Sembunyikan' items from ordering catalog
   const visibleMenus = menuItems.filter(item => {
@@ -28,15 +80,15 @@ export default function HomePage() {
     return true;
   });
 
-  // Calculate totals
+  // Calculate totals (menghitung juga item lama yang Habis/Disembunyikan/terhapus)
   const totalItemsCount = Object.values(draftOrder.items).reduce((acc, curr) => acc + (curr.quantity || 0), 0);
   const grandTotal = Object.entries(draftOrder.items).reduce((acc, [itemId, itemData]) => {
-    const product = menuItems.find(m => m.id === itemId);
-    if (!product || !itemData.quantity) return acc;
-    return acc + (product.price * itemData.quantity);
+    if (!itemData?.quantity) return acc;
+    const { price } = getDraftItemMeta(itemId, itemData);
+    return acc + (price * itemData.quantity);
   }, 0);
 
-  // Quantity control helpers
+  // Quantity control helpers (mempertahankan metadata nama & harga asli jika ada)
   const handleQuantityChange = (itemId, newQty) => {
     const qty = Math.max(0, parseInt(newQty) || 0);
     setDraftOrder(prev => {
@@ -45,6 +97,7 @@ export default function HomePage() {
         delete currentItems[itemId];
       } else {
         currentItems[itemId] = {
+          ...currentItems[itemId],
           quantity: qty,
           notes: currentItems[itemId]?.notes || ''
         };
@@ -66,6 +119,20 @@ export default function HomePage() {
     });
   };
 
+  // Batalkan tagihan UNPAID saat mode edit dan semua item dikosongkan
+  const handleConfirmCancelEditingBill = () => {
+    if (!draftOrder.editingOrderId) return;
+    setOrders(prev => prev.filter(o => o.id !== draftOrder.editingOrderId));
+    setDraftOrder({
+      customerName: '',
+      orderType: 'Makan Sini',
+      items: {},
+      editingOrderId: null
+    });
+    setShowCancelBillConfirm(false);
+    setActiveNav('dashboard');
+  };
+
   // Submit & Open Bill
   const handleSaveAndOpenBill = () => {
     if (!draftOrder.customerName.trim()) {
@@ -75,7 +142,11 @@ export default function HomePage() {
     }
 
     if (totalItemsCount === 0) {
-      setErrorMsg('Pilih minimal 1 menu sebelum membuka tagihan!');
+      setErrorMsg(
+        draftOrder.editingOrderId
+          ? 'Tagihan tidak boleh kosong. Tambahkan minimal 1 menu atau batalkan tagihan ini.'
+          : 'Pilih minimal 1 menu sebelum membuka tagihan!'
+      );
       return;
     }
 
@@ -85,18 +156,20 @@ export default function HomePage() {
     const timeString = getWIBTimeString(now);
     const dateString = getLocalDate(now);
 
-    // Format items detail for the order
-    const orderedItems = Object.entries(draftOrder.items).map(([itemId, data]) => {
-      const product = menuItems.find(m => m.id === itemId);
-      return {
-        id: itemId,
-        name: product?.name || 'Item',
-        price: product?.price || 0,
-        quantity: data.quantity,
-        notes: data.notes || '',
-        subtotal: (product?.price || 0) * data.quantity
-      };
-    });
+    // Format items detail for the order (harga asli item lama tetap terjaga)
+    const orderedItems = Object.entries(draftOrder.items)
+      .filter(([, data]) => (data?.quantity || 0) > 0)
+      .map(([itemId, data]) => {
+        const { name, price } = getDraftItemMeta(itemId, data);
+        return {
+          id: itemId,
+          name,
+          price,
+          quantity: data.quantity,
+          notes: data.notes || '',
+          subtotal: price * data.quantity
+        };
+      });
 
     if (draftOrder.editingOrderId) {
       // Update existing order (Open Bill injection)
@@ -238,6 +311,80 @@ export default function HomePage() {
           </div>
         </div>
       </div>
+
+      {/* Pesanan Sudah Tercatat di Tagihan (Menu Habis / Sembunyikan / Dihapus saat Mode Edit) */}
+      {lockedEditItems.length > 0 && (
+        <div className="bg-white rounded-3xl p-4 sm:p-5 border border-amber-200 shadow-sm shadow-amber-100/40 space-y-3 animate-fade-in">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs sm:text-sm font-extrabold text-emerald-950">
+                Pesanan Sudah Tercatat di Tagihan
+              </h4>
+              <p className="text-[11px] text-stone-500">
+                Menu berikut sudah tercatat sebelumnya. Anda tetap bisa mempertahankan atau menguranginya.
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            {lockedEditItems.map(({ itemId, data, meta }) => (
+              <div
+                key={itemId}
+                className="p-3 rounded-2xl bg-amber-50/50 border border-amber-200/70 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-xs sm:text-sm text-emerald-950 truncate">
+                        {meta.name}
+                      </span>
+                      {meta.statusLabel && (
+                        <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                          {meta.statusLabel}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-extrabold text-emerald-700 mt-0.5">
+                      Rp {meta.price.toLocaleString('id-ID')}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 bg-white p-1 rounded-xl border border-amber-200 flex-shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleQuantityChange(itemId, data.quantity - 1)}
+                      className="w-7 h-7 rounded-lg bg-stone-100 hover:bg-stone-200 text-stone-800 flex items-center justify-center font-bold active:scale-95 transition-all"
+                      aria-label="Kurangi jumlah"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="w-8 text-center font-black text-sm text-emerald-950">
+                      {data.quantity}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!meta.canIncrement}
+                      onClick={() => handleQuantityChange(itemId, data.quantity + 1)}
+                      className="w-7 h-7 rounded-lg bg-emerald-500 hover:bg-emerald-600 disabled:opacity-30 disabled:cursor-not-allowed text-white flex items-center justify-center font-bold active:scale-95 transition-all"
+                      aria-label="Tambah jumlah"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="text"
+                  value={data.notes || ''}
+                  onChange={(e) => handleNotesChange(itemId, e.target.value)}
+                  placeholder="Catatan item..."
+                  className="w-full text-[11px] sm:text-xs px-2.5 py-1.5 rounded-xl bg-white text-emerald-950 placeholder:text-stone-400 border border-amber-200/70 focus:outline-none focus:ring-1 focus:ring-emerald-400"
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Jika Belum Ada Menu Sama Sekali (Zero Default Data) */}
       {menuItems.length === 0 ? (
@@ -401,17 +548,64 @@ export default function HomePage() {
             </div>
           </div>
 
-          {/* Action Button: Simpan & Buka Tagihan */}
-          <button
-            type="button"
-            onClick={handleSaveAndOpenBill}
-            className="w-full sm:w-auto px-5 sm:px-7 py-3 sm:py-3.5 rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-white font-extrabold text-xs sm:text-base flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/25 active:scale-95 transition-all duration-200"
-          >
-            <Receipt className="w-4 h-4 sm:w-5 sm:h-5" />
-            <span>Simpan & Buka Tagihan</span>
-          </button>
+          {/* Action Button: Simpan & Buka Tagihan (atau Batalkan Tagihan Ini saat mode edit kosong) */}
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            {draftOrder.editingOrderId && totalItemsCount === 0 && (
+              <button
+                type="button"
+                onClick={() => setShowCancelBillConfirm(true)}
+                className="flex-1 sm:flex-initial px-4 sm:px-5 py-3 sm:py-3.5 rounded-2xl bg-rose-500 hover:bg-rose-600 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-lg shadow-rose-500/25 active:scale-95 transition-all"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Batalkan Tagihan Ini</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={Boolean(draftOrder.editingOrderId && totalItemsCount === 0)}
+              onClick={handleSaveAndOpenBill}
+              className="flex-1 sm:flex-initial px-5 sm:px-7 py-3 sm:py-3.5 rounded-2xl bg-emerald-500 hover:bg-emerald-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-extrabold text-xs sm:text-base flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/25 active:scale-95 transition-all duration-200"
+            >
+              <Receipt className="w-4 h-4 sm:w-5 sm:h-5" />
+              <span>{draftOrder.editingOrderId ? 'Simpan Perubahan' : 'Simpan & Buka Tagihan'}</span>
+            </button>
+          </div>
         </div>
       </div>
+
+      {/* Modal Konfirmasi Batalkan Tagihan Kosong (Mode Edit) */}
+      {showCancelBillConfirm && draftOrder.editingOrderId && (
+        <div className="fixed inset-0 z-50 bg-stone-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-rose-100 animate-fade-in text-center space-y-4">
+            <div className="w-14 h-14 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
+              <AlertTriangle className="w-7 h-7" />
+            </div>
+            <div>
+              <h3 className="text-lg font-black text-rose-950 mb-1">Batalkan Tagihan Ini?</h3>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                Semua menu pada tagihan <strong>{draftOrder.customerName}</strong> sudah kosong. Tagihan belum lunas ini akan dihapus.
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowCancelBillConfirm(false)}
+                className="py-3 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold text-xs"
+              >
+                Kembali
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmCancelEditingBill}
+                className="py-3 rounded-xl bg-rose-500 hover:bg-rose-600 text-white font-extrabold text-xs shadow-md shadow-rose-500/25"
+              >
+                Ya, Batalkan
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

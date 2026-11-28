@@ -1,9 +1,39 @@
-import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useMemo } from 'react';
 import { logError } from '../utils/errorLogger';
 import { compressImageToBase64 } from '../utils/imageHelper';
 import { decodeQrisFromImage } from '../utils/qrisHelper';
-import { runCloudBackup } from '../lib/syncService';
-import { useNetworkStatus } from '../hooks/useNetworkStatus';
+import { configureAutoReconnect } from '../utils/bluetoothPrinter';
+import { getOldPaidOrders } from '../utils/dateHelper';
+
+const STORAGE_KEYS = [
+  'kokikasir_menu',
+  'kokikasir_orders',
+  'kokikasir_qris_image',
+  'kokikasir_store_settings',
+  'kokikasir_error_logs'
+];
+const SAFE_STORAGE_LIMIT_BYTES = 4.5 * 1024 * 1024;
+
+/**
+ * Estimasi ringan penggunaan kapasitas data perangkat dari 5 key penyimpanan KokiKasir.
+ * @returns {{bytes: number, percent: number, level: 'safe'|'warn'|'danger'}}
+ */
+export function estimateDeviceStorageUsage() {
+  let bytes = 0;
+  try {
+    STORAGE_KEYS.forEach((key) => {
+      const val = localStorage.getItem(key);
+      if (val) {
+        bytes += (key.length + val.length) * 2;
+      }
+    });
+  } catch {
+    // Abaikan jika browser membatasi akses
+  }
+  const percent = Math.min(100, Math.round((bytes / SAFE_STORAGE_LIMIT_BYTES) * 100));
+  const level = percent > 85 ? 'danger' : percent >= 70 ? 'warn' : 'safe';
+  return { bytes, percent, level };
+}
 
 const DEFAULT_STORE_SETTINGS = {
   logo: '',
@@ -14,20 +44,19 @@ const DEFAULT_STORE_SETTINGS = {
   // Pengaturan printer
   printerMode: 'none', // 'none' | 'browser' | 'bluetooth'
   autoPrint: false,
+  lastPrinterId: '',
   lastPrinterName: '',
-  // Cadangan cloud (Google Drive via Apps Script)
-  cloudBackupUrl: '',
-  cloudBackupPin: '',
+  logoThreshold: 165,
   // QRIS dinamis (hasil baca foto QRIS statis)
   qrisPayload: '',
   qrisMerchantName: '',
-  qrisMerchantCity: ''
+  qrisMerchantCity: '',
+  // Waktu backup manual terakhir (.json)
+  lastBackupAt: null
 };
 
 const STORAGE_FULL_MESSAGE =
   'Memori perangkat hampir penuh. Hapus sebagian foto menu atau lakukan backup data.';
-
-const CLOUD_BACKUP_DEBOUNCE_MS = 3000;
 
 function isQuotaExceededError(e) {
   return (
@@ -39,11 +68,23 @@ function isQuotaExceededError(e) {
   );
 }
 
+/** Bersihkan field cadangan cloud lama saat membaca pengaturan atau file backup. */
+function normalizeStoreSettings(raw) {
+  if (!raw || typeof raw !== 'object') return DEFAULT_STORE_SETTINGS;
+  // eslint-disable-next-line no-unused-vars
+  const { cloudBackupUrl, cloudBackupPin, ...rest } = raw;
+  return {
+    ...DEFAULT_STORE_SETTINGS,
+    ...rest,
+    lastPrinterId: typeof rest.lastPrinterId === 'string' ? rest.lastPrinterId : '',
+    logoThreshold: Number.isFinite(Number(rest.logoThreshold)) ? Number(rest.logoThreshold) : 165,
+    lastBackupAt: typeof rest.lastBackupAt === 'string' && rest.lastBackupAt ? rest.lastBackupAt : null
+  };
+}
+
 const AppContext = createContext();
 
 export function AppProvider({ children }) {
-  const { isOnline } = useNetworkStatus();
-
   // Navigation active tab: 'home' | 'dashboard' | 'menu' | 'reports' | 'settings'
   const [activeNav, setActiveNav] = useState('home');
 
@@ -55,7 +96,7 @@ export function AppProvider({ children }) {
     try {
       const saved = localStorage.getItem('kokikasir_menu');
       return saved ? JSON.parse(saved) : [];
-    } catch (e) {
+    } catch {
       return [];
     }
   });
@@ -65,7 +106,7 @@ export function AppProvider({ children }) {
     try {
       const saved = localStorage.getItem('kokikasir_orders');
       return saved ? JSON.parse(saved) : [];
-    } catch (e) {
+    } catch {
       return [];
     }
   });
@@ -74,17 +115,17 @@ export function AppProvider({ children }) {
   const [qrisImage, setQrisImage] = useState(() => {
     try {
       return localStorage.getItem('kokikasir_qris_image') || '';
-    } catch (e) {
+    } catch {
       return '';
     }
   });
 
-  // Store Personalization Settings (Logo, Nama Toko, Telp, Jam Buka, Bio, Printer, Cloud)
+  // Store Personalization Settings (Logo, Nama Toko, Telp, Jam Buka, Bio, Printer, QRIS)
   const [storeSettings, setStoreSettings] = useState(() => {
     try {
       const saved = localStorage.getItem('kokikasir_store_settings');
-      return saved ? { ...DEFAULT_STORE_SETTINGS, ...JSON.parse(saved) } : DEFAULT_STORE_SETTINGS;
-    } catch (e) {
+      return saved ? normalizeStoreSettings(JSON.parse(saved)) : DEFAULT_STORE_SETTINGS;
+    } catch {
       return DEFAULT_STORE_SETTINGS;
     }
   });
@@ -141,43 +182,19 @@ export function AppProvider({ children }) {
     safeWrite('kokikasir_store_settings', JSON.stringify(storeSettings));
   }, [storeSettings]);
 
-  /* ───────────── Cadangan cloud otomatis (Google Drive) ───────────── */
+  /* ───────────── Auto-reconnect Printer Bluetooth (hanya saat mode bluetooth) ───────────── */
 
-  const latestDataRef = useRef({ storeSettings, qrisImage, menuItems, orders });
-  latestDataRef.current = { storeSettings, qrisImage, menuItems, orders };
-
-  const debounceTimerRef = useRef(null);
-  const isFirstDataRunRef = useRef(true);
-  const wasOnlineRef = useRef(isOnline);
-
-  const scheduleCloudBackup = () => {
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    debounceTimerRef.current = setTimeout(() => {
-      runCloudBackup(latestDataRef.current);
-    }, CLOUD_BACKUP_DEBOUNCE_MS);
-  };
-
-  // Data berubah (order dibayar, menu/pengaturan diubah) → cadangkan di latar belakang
   useEffect(() => {
-    if (isFirstDataRunRef.current) {
-      isFirstDataRunRef.current = false;
-      return;
-    }
-    if (!storeSettings.cloudBackupUrl || !isOnline) return;
-    scheduleCloudBackup();
-  }, [orders, menuItems, storeSettings, qrisImage]);
+    configureAutoReconnect({
+      enabled: storeSettings?.printerMode === 'bluetooth',
+      lastPrinterId: storeSettings?.lastPrinterId || '',
+      lastPrinterName: storeSettings?.lastPrinterName || ''
+    });
 
-  // Kembali online setelah offline → cadangkan otomatis
-  useEffect(() => {
-    if (!wasOnlineRef.current && isOnline && latestDataRef.current.storeSettings.cloudBackupUrl) {
-      scheduleCloudBackup();
-    }
-    wasOnlineRef.current = isOnline;
-  }, [isOnline]);
-
-  useEffect(() => () => {
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-  }, []);
+    return () => {
+      configureAutoReconnect({ enabled: false });
+    };
+  }, [storeSettings?.printerMode, storeSettings?.lastPrinterId, storeSettings?.lastPrinterName]);
 
   /* ───────────── QRIS: foto statis → QRIS dinamis (offline) ───────────── */
 
@@ -257,20 +274,99 @@ export function AppProvider({ children }) {
     };
   }, []);
 
+  /* ───────────── Koreksi Transaksi PAID (Human Error) ───────────── */
+
+  /**
+   * Ubah metode pembayaran transaksi PAID antara QRIS dan TUNAI.
+   */
+  const updatePaidOrderPayment = (orderId, { paymentMethod, cashReceived, change } = {}) => {
+    const normalized = String(paymentMethod || '').toUpperCase() === 'TUNAI' ? 'TUNAI' : 'QRIS';
+    setOrders(prev => prev.map(order => {
+      if (order.id !== orderId || order.status !== 'PAID') return order;
+
+      if (normalized === 'TUNAI') {
+        const cash =
+          cashReceived !== undefined && cashReceived !== '' && Number.isFinite(Number(cashReceived))
+            ? Number(cashReceived)
+            : order.total;
+        const chg =
+          change !== undefined && change !== '' && Number.isFinite(Number(change))
+            ? Number(change)
+            : Math.max(0, cash - order.total);
+        return {
+          ...order,
+          paymentMethod: 'TUNAI',
+          cashGiven: cash,
+          change: chg
+        };
+      }
+
+      // eslint-disable-next-line no-unused-vars
+      const { cashGiven, change: _oldChange, ...rest } = order;
+      return {
+        ...rest,
+        paymentMethod: 'QRIS'
+      };
+    }));
+  };
+
+  /**
+   * Kembalikan transaksi PAID yang keliru ke status UNPAID agar muncul lagi di tab Belum Lunas.
+   */
+  const reopenPaidOrder = (orderId) => {
+    setOrders(prev => prev.map(order => {
+      if (order.id !== orderId || order.status !== 'PAID') return order;
+      // eslint-disable-next-line no-unused-vars
+      const { paidAt, paidTimestamp, paymentMethod, cashGiven, change, ...rest } = order;
+      return {
+        ...rest,
+        status: 'UNPAID'
+      };
+    }));
+  };
+
+  /**
+   * Hapus permanen transaksi PAID yang salah dicatat.
+   */
+  const deletePaidOrder = (orderId) => {
+    setOrders(prev => prev.filter(order => order.id !== orderId));
+  };
+
+  /**
+   * Catat waktu backup manual (.json) terakhir ke pengaturan toko.
+   */
+  const recordManualBackup = () => {
+    const nowIso = new Date().toISOString();
+    setStoreSettings(prev => ({ ...prev, lastBackupAt: nowIso }));
+    return nowIso;
+  };
+
+  /**
+   * Bersihkan hanya transaksi PAID yang lebih tua dari N hari (default 150 hari / 5 bulan).
+   * Tidak pernah menyentuh transaksi UNPAID.
+   * @returns {number} jumlah transaksi yang dibersihkan
+   */
+  const pruneOldPaidOrders = (days = 150) => {
+    const oldList = getOldPaidOrders(orders, days);
+    if (oldList.length === 0) return 0;
+    const oldIds = new Set(oldList.map(o => o.id));
+    setOrders(prev => prev.filter(order => !(order.status === 'PAID' && oldIds.has(order.id))));
+    return oldIds.size;
+  };
+
+  // Estimasi kapasitas data di perangkat (diperbarui saat data utama berubah)
+  const storageUsage = useMemo(
+    () => estimateDeviceStorageUsage(),
+    [menuItems, orders, qrisImage, storeSettings]
+  );
+
   // Helper counts
   const unpaidCount = orders.filter(o => o.status === 'UNPAID').length;
   const paidCount = orders.filter(o => o.status === 'PAID').length;
 
   // Restore all app data from a validated backup object
   const restoreBackup = (backupData) => {
-    const incomingSettings = backupData.storeSettings || {};
-    const nextStoreSettings = {
-      ...DEFAULT_STORE_SETTINGS,
-      ...incomingSettings,
-      // Pertahankan link & PIN cloud perangkat ini jika tidak ada di file cadangan
-      cloudBackupUrl: incomingSettings.cloudBackupUrl ?? storeSettings.cloudBackupUrl ?? '',
-      cloudBackupPin: incomingSettings.cloudBackupPin ?? storeSettings.cloudBackupPin ?? ''
-    };
+    const nextStoreSettings = normalizeStoreSettings(backupData.storeSettings || {});
     const nextQrisImage = typeof backupData.qrisImage === 'string' ? backupData.qrisImage : '';
     const nextMenuItems = Array.isArray(backupData.menuItems) ? backupData.menuItems : [];
     const nextOrders = Array.isArray(backupData.orders) ? backupData.orders : [];
@@ -337,6 +433,12 @@ export function AppProvider({ children }) {
         saveQrisFromFile,
         clearQris,
         qrisDecoding,
+        updatePaidOrderPayment,
+        reopenPaidOrder,
+        deletePaidOrder,
+        recordManualBackup,
+        pruneOldPaidOrders,
+        storageUsage,
         storageWarning,
         dismissStorageWarning: () => setStorageWarning('')
       }}

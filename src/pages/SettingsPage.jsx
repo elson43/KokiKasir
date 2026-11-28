@@ -1,21 +1,24 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import * as XLSX from 'xlsx';
 import { useApp } from '../context/AppContext';
 import { compressImageToBase64 } from '../utils/imageHelper';
-import { getLocalDate, formatDateShortID, formatWIBDateTime } from '../utils/dateHelper';
+import {
+  getLocalDate,
+  formatDateShortID,
+  formatDateToDDMMYYYY,
+  formatWIBDateTime,
+  getOldPaidOrders,
+  isBackupOverdue
+} from '../utils/dateHelper';
 import {
   isBluetoothSupported,
   getPrinterStatus,
   subscribePrinterStatus,
   connectPrinter,
   disconnectPrinter,
-  printTestReceipt
+  printTestReceipt,
+  renderLogoThermalPreview
 } from '../utils/bluetoothPrinter';
-import {
-  runCloudBackup,
-  pullCloudBackup,
-  getLastSyncedAt
-} from '../lib/syncService';
-import { useNetworkStatus } from '../hooks/useNetworkStatus';
 import Logo from '../components/Logo';
 import QrisStatusBadge from '../components/QrisStatusBadge';
 import { 
@@ -41,9 +44,9 @@ import {
   AlertTriangle,
   Printer,
   Bluetooth,
-  Cloud,
-  ChevronDown,
-  CreditCard
+  CreditCard,
+  Archive,
+  FileSpreadsheet
 } from 'lucide-react';
 
 /**
@@ -78,7 +81,10 @@ export default function SettingsPage() {
     qrisDecoding,
     storeSettings,
     setStoreSettings,
-    restoreBackup
+    restoreBackup,
+    recordManualBackup,
+    pruneOldPaidOrders,
+    storageUsage
   } = useApp();
 
   // Local state for Store Customization form
@@ -196,9 +202,6 @@ export default function SettingsPage() {
 
     try {
       const storedSettings = readStoredJson('kokikasir_store_settings', storeSettings);
-      // PIN cloud bersifat rahasia dan tidak ikut dalam file backup
-      // eslint-disable-next-line no-unused-vars
-      const { cloudBackupPin, ...settingsWithoutPin } = storedSettings || {};
       const storedQris = localStorage.getItem('kokikasir_qris_image') ?? qrisImage ?? '';
       const storedMenu = readStoredJson('kokikasir_menu', menuItems);
       const storedOrders = readStoredJson('kokikasir_orders', orders);
@@ -208,7 +211,7 @@ export default function SettingsPage() {
         version: 1,
         exportedAt: new Date().toISOString(),
         data: {
-          storeSettings: settingsWithoutPin,
+          storeSettings: storedSettings,
           qrisImage: storedQris,
           menuItems: storedMenu,
           orders: storedOrders
@@ -227,6 +230,7 @@ export default function SettingsPage() {
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
 
+      recordManualBackup();
       showSuccessToast('File backup JSON berhasil diunduh!');
     } catch (err) {
       setBackupErrorMsg('Gagal membuat file backup: ' + err.message);
@@ -288,8 +292,32 @@ export default function SettingsPage() {
   const [printerStatus, setPrinterStatus] = useState(() => getPrinterStatus());
   const [printerBusy, setPrinterBusy] = useState(false);
   const [printerMsg, setPrinterMsg] = useState('');
+  const [thermalPreviewUrl, setThermalPreviewUrl] = useState('');
 
   useEffect(() => subscribePrinterStatus(setPrinterStatus), []);
+
+  const logoDarkness = storeSettings?.logoThreshold ?? 165;
+
+  // Perbarui pratinjau cetak thermal setiap kali logo atau tingkat kepekatan berubah
+  useEffect(() => {
+    if (!storeForm.logo) {
+      setThermalPreviewUrl('');
+      return;
+    }
+
+    let cancelled = false;
+    renderLogoThermalPreview(storeForm.logo, logoDarkness)
+      .then((url) => {
+        if (!cancelled) setThermalPreviewUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setThermalPreviewUrl('');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [storeForm.logo, logoDarkness]);
 
   const printerMode = storeSettings?.printerMode || 'none';
   const autoPrintEnabled = Boolean(storeSettings?.autoPrint) && printerMode !== 'none';
@@ -304,8 +332,8 @@ export default function SettingsPage() {
     setPrinterMsg('');
     setPrinterBusy(true);
     try {
-      const name = await connectPrinter();
-      updateSettings({ lastPrinterName: name });
+      const { id, name } = await connectPrinter();
+      updateSettings({ lastPrinterId: id, lastPrinterName: name });
       setPrinterMsg(`Printer "${name}" berhasil terhubung.`);
     } catch (err) {
       if (err?.name === 'NotFoundError') {
@@ -327,7 +355,11 @@ export default function SettingsPage() {
     setPrinterMsg('');
     setPrinterBusy(true);
     try {
-      await printTestReceipt(storeSettings);
+      await printTestReceipt({
+        ...storeSettings,
+        logo: storeForm.logo || storeSettings?.logo || '',
+        logoThreshold: storeSettings?.logoThreshold ?? 165
+      });
       setPrinterMsg('Tes cetak terkirim ke printer.');
     } catch (err) {
       setPrinterMsg(err?.message || 'Tes cetak gagal. Coba hubungkan ulang printer.');
@@ -336,92 +368,49 @@ export default function SettingsPage() {
     }
   };
 
-  /* ───────────── Cadangan Otomatis (Google Drive) ───────────── */
-  const { isOnline, syncState } = useNetworkStatus();
-  const [cloudOpen, setCloudOpen] = useState(false);
-  const [cloudForm, setCloudForm] = useState({
-    url: storeSettings?.cloudBackupUrl || '',
-    pin: storeSettings?.cloudBackupPin || ''
-  });
-  const [cloudBusy, setCloudBusy] = useState('');
-  const [cloudMsg, setCloudMsg] = useState({ type: '', text: '' });
-  const [lastSyncedAt, setLastSyncedAt] = useState(() => getLastSyncedAt());
+  // Pemeliharaan Data: Transaksi PAID > 150 hari (5 bulan)
+  const [showPruneModal, setShowPruneModal] = useState(false);
+  const oldPaidOrders = useMemo(() => getOldPaidOrders(orders, 150), [orders]);
+  const backupOverdue = useMemo(
+    () => isBackupOverdue(storeSettings?.lastBackupAt, 7),
+    [storeSettings?.lastBackupAt]
+  );
 
-  useEffect(() => {
-    setLastSyncedAt(getLastSyncedAt());
-  }, [syncState]);
-
-  const saveCloudForm = () => {
-    const url = cloudForm.url.trim();
-    const pin = cloudForm.pin.trim();
-    updateSettings({ cloudBackupUrl: url, cloudBackupPin: pin });
-    return { url, pin };
+  const exportOldPaidToExcel = (list) => {
+    const rows = list.map((o) => ({
+      'No. Transaksi': o.id,
+      Tanggal: formatDateToDDMMYYYY(o.date || getLocalDate()),
+      Waktu: o.paidAt || o.createdAt || '-',
+      'Nama Pelanggan': o.customerName,
+      Tipe: o.orderType || '-',
+      Metode: o.paymentMethod || 'TUNAI',
+      'Rincian Menu': (o.items || []).map((i) => `${i.quantity}x ${i.name}`).join(', '),
+      'Total (Rp)': o.total || 0
+    }));
+    const worksheet = XLSX.utils.json_to_sheet(rows);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Arsip Transaksi Lama');
+    XLSX.writeFile(workbook, `kokikasir-arsip-lama-${getLocalDate()}.xlsx`);
   };
 
-  const handleSaveCloudSettings = () => {
-    saveCloudForm();
-    setCloudMsg({ type: 'ok', text: 'Pengaturan cadangan cloud disimpan.' });
-  };
-
-  const handleCloudPush = async () => {
-    setCloudMsg({ type: '', text: '' });
-    const { url, pin } = saveCloudForm();
-
-    if (!url) {
-      setCloudMsg({ type: 'error', text: 'Isi Link Cadangan Cloud terlebih dahulu.' });
-      return;
-    }
-    if (!isOnline) {
-      setCloudMsg({ type: 'error', text: 'Perangkat sedang offline. Coba lagi saat tersambung internet.' });
-      return;
-    }
-
-    setCloudBusy('push');
-    const result = await runCloudBackup({
-      storeSettings: { ...storeSettings, cloudBackupUrl: url, cloudBackupPin: pin },
-      qrisImage,
-      menuItems,
-      orders
-    });
-    setCloudBusy('');
-    setLastSyncedAt(getLastSyncedAt());
-
-    if (result.ok) {
-      setCloudMsg({ type: 'ok', text: 'Data berhasil dicadangkan ke cloud.' });
-    } else if (result.skipped) {
-      setCloudMsg({ type: 'error', text: 'Pencadangan sedang berjalan. Coba lagi sebentar.' });
-    } else {
-      setCloudMsg({ type: 'error', text: result.error || 'Pencadangan gagal. Periksa link dan kode keamanan.' });
-    }
-  };
-
-  const handleCloudPull = async () => {
-    setCloudMsg({ type: '', text: '' });
-    const { url, pin } = saveCloudForm();
-
-    if (!url) {
-      setCloudMsg({ type: 'error', text: 'Isi Link Cadangan Cloud terlebih dahulu.' });
-      return;
-    }
-    if (!isOnline) {
-      setCloudMsg({ type: 'error', text: 'Perangkat sedang offline. Coba lagi saat tersambung internet.' });
-      return;
-    }
-
-    setCloudBusy('pull');
+  const handleExportAndPruneOld = () => {
+    if (oldPaidOrders.length === 0) return;
     try {
-      const payload = await pullCloudBackup(url, pin);
-      if (!isValidKokiKasirBackup(payload)) {
-        setCloudMsg({ type: 'error', text: 'Data di cloud bukan cadangan KokiKasir yang valid.' });
-        return;
-      }
-      setPendingBackup({ fileName: 'Cadangan Cloud (Google Drive)', payload });
-      setShowRestoreConfirmModal(true);
+      exportOldPaidToExcel(oldPaidOrders);
+      const removed = pruneOldPaidOrders(150);
+      setShowPruneModal(false);
+      showSuccessToast(`${removed} transaksi lama berhasil diekspor ke Excel dan dibersihkan.`);
     } catch (err) {
-      setCloudMsg({ type: 'error', text: err?.message || 'Gagal mengambil data dari cloud.' });
-    } finally {
-      setCloudBusy('');
+      setShowPruneModal(false);
+      setBackupErrorMsg('Gagal mengekspor arsip Excel: ' + err.message);
     }
+  };
+
+  const handlePruneOldWithoutExport = () => {
+    if (oldPaidOrders.length === 0) return;
+    const removed = pruneOldPaidOrders(150);
+    setShowPruneModal(false);
+    showSuccessToast(`${removed} transaksi lama berhasil dibersihkan.`);
   };
 
   // Open Reset Modal
@@ -522,54 +511,108 @@ export default function SettingsPage() {
             <input
               type="file"
               ref={logoGalleryRef}
-              accept="image/*"
+              accept="image/png,image/jpeg,image/webp"
               onChange={handleLogoUpload}
               className="hidden"
             />
             <input
               type="file"
               ref={logoCameraRef}
-              accept="image/*"
+              accept="image/png,image/jpeg,image/webp"
               capture="environment"
               onChange={handleLogoUpload}
               className="hidden"
             />
 
+            <p className="text-[11px] text-stone-500 mb-2">
+              Mendukung PNG (tanpa latar), JPG, atau WebP.
+            </p>
+
             {storeForm.logo ? (
-              <div className="flex items-center gap-4 p-3 rounded-2xl bg-stone-50 border border-emerald-200">
-                <div className="w-20 h-20 rounded-2xl overflow-hidden bg-white border border-stone-200 shadow-xs flex items-center justify-center p-1 flex-shrink-0">
-                  <img
-                    src={storeForm.logo}
-                    alt="Logo Toko"
-                    className="w-full h-full object-contain"
-                  />
+              <div className="space-y-3">
+                <div className="flex items-center gap-4 p-3 rounded-2xl bg-stone-50 border border-emerald-200">
+                  <div className="w-20 h-20 rounded-2xl overflow-hidden bg-white border border-stone-200 shadow-xs flex items-center justify-center p-1 flex-shrink-0">
+                    <img
+                      src={storeForm.logo}
+                      alt="Logo Toko"
+                      className="w-full h-full object-contain"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-bold text-emerald-950">Logo Kustom Aktif</div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => logoCameraRef.current?.click()}
+                        className="px-2.5 py-1.5 rounded-xl bg-white border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs font-bold flex items-center gap-1 shadow-xs"
+                      >
+                        <Camera className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Kamera</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => logoGalleryRef.current?.click()}
+                        className="px-2.5 py-1.5 rounded-xl bg-white border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs font-bold flex items-center gap-1 shadow-xs"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Galeri</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setStoreForm(prev => ({ ...prev, logo: '' }))}
+                        className="px-2.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold shadow-xs hover:bg-rose-100"
+                      >
+                        Hapus
+                      </button>
+                    </div>
+                  </div>
                 </div>
-                <div className="space-y-1.5">
-                  <div className="text-xs font-bold text-emerald-950">Logo Kustom Aktif</div>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => logoCameraRef.current?.click()}
-                      className="px-2.5 py-1.5 rounded-xl bg-white border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs font-bold flex items-center gap-1 shadow-xs"
-                    >
-                      <Camera className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Kamera</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => logoGalleryRef.current?.click()}
-                      className="px-2.5 py-1.5 rounded-xl bg-white border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs font-bold flex items-center gap-1 shadow-xs"
-                    >
-                      <Upload className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Galeri</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setStoreForm(prev => ({ ...prev, logo: '' }))}
-                      className="px-2.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold shadow-xs hover:bg-rose-100"
-                    >
-                      Hapus
-                    </button>
+
+                {/* Pratinjau Cetak Thermal & Slider Kepekatan Logo */}
+                <div className="p-3.5 rounded-2xl bg-emerald-50/60 border border-emerald-100 space-y-3">
+                  <div className="text-xs font-extrabold text-emerald-950">
+                    Pratinjau Cetak Thermal
+                  </div>
+
+                  <div className="bg-white rounded-xl p-3 border border-stone-200/70 flex items-center justify-center min-h-[72px]">
+                    {thermalPreviewUrl ? (
+                      <img
+                        src={thermalPreviewUrl}
+                        alt="Pratinjau Cetak Thermal"
+                        className="max-h-20 max-w-[184px] object-contain"
+                      />
+                    ) : (
+                      <span className="text-[11px] text-stone-400">Menyiapkan pratinjau...</span>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="logo-darkness-slider" className="text-xs font-bold text-emerald-900">
+                        Kepekatan Logo
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => updateSettings({ logoThreshold: 165 })}
+                        className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 underline underline-offset-2"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                    <input
+                      id="logo-darkness-slider"
+                      type="range"
+                      min={80}
+                      max={230}
+                      step={5}
+                      value={logoDarkness}
+                      onChange={(e) => updateSettings({ logoThreshold: Number(e.target.value) })}
+                      className="w-full accent-emerald-500 cursor-pointer"
+                    />
+                    <div className="flex items-center justify-between text-[11px] text-stone-500 font-medium">
+                      <span>Lebih Terang</span>
+                      <span>Lebih Gelap</span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -816,15 +859,21 @@ export default function SettingsPage() {
             ) : (
               <>
                 <div className="flex items-center gap-2 text-xs font-bold">
-                  <Bluetooth className={`w-4 h-4 ${printerStatus.connected ? 'text-emerald-600' : 'text-stone-400'}`} />
+                  <Bluetooth className={`w-4 h-4 ${printerStatus.connected ? 'text-emerald-600' : printerStatus.connecting ? 'text-teal-600 animate-pulse' : 'text-stone-400'}`} />
                   <span
                     className={`px-2.5 py-1 rounded-full ${
                       printerStatus.connected
                         ? 'bg-emerald-100 text-emerald-800'
-                        : 'bg-stone-200 text-stone-600'
+                        : printerStatus.connecting
+                          ? 'bg-teal-50 text-teal-800 border border-teal-200'
+                          : 'bg-stone-200 text-stone-600'
                     }`}
                   >
-                    {printerStatus.connected ? `Terhubung: ${printerStatus.name}` : 'Belum terhubung'}
+                    {printerStatus.connected
+                      ? `Terhubung: ${printerStatus.name}`
+                      : printerStatus.connecting
+                        ? 'Menyambungkan...'
+                        : 'Belum terhubung'}
                   </span>
                 </div>
 
@@ -936,6 +985,26 @@ export default function SettingsPage() {
           </span>
         </div>
 
+        {/* Status Waktu Backup Manual Terakhir */}
+        {storeSettings?.lastBackupAt ? (
+          <div className="space-y-1">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50/70 border border-emerald-200/70 text-emerald-900 text-xs font-semibold">
+              <Clock className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
+              <span>Terakhir backup: <strong>{formatWIBDateTime(storeSettings.lastBackupAt)}</strong></span>
+            </div>
+            {backupOverdue && (
+              <p className="text-[11px] text-amber-800 font-semibold">
+                Disarankan backup rutin agar data usaha tetap aman.
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />
+            <span>Belum pernah backup data</span>
+          </div>
+        )}
+
         {/* Error Alert Backup/Restore */}
         {backupErrorMsg && (
           <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center gap-2.5 animate-fade-in">
@@ -973,97 +1042,78 @@ export default function SettingsPage() {
             <span>Restore Data (Import)</span>
           </button>
         </div>
+      </div>
 
-        {/* Cadangan Otomatis (Google Drive) */}
-        <div className="rounded-2xl border border-emerald-100 overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setCloudOpen(prev => !prev)}
-            className="w-full flex items-center justify-between gap-3 px-4 py-3 bg-emerald-50/60 hover:bg-emerald-50 text-left transition-colors"
-          >
-            <span className="flex items-center gap-2 text-sm font-extrabold text-emerald-950">
-              <Cloud className="w-4 h-4 text-emerald-600" />
-              Cadangan Otomatis (Google Drive)
-            </span>
-            <ChevronDown className={`w-4 h-4 text-emerald-700 transition-transform ${cloudOpen ? 'rotate-180' : ''}`} />
-          </button>
-
-          {cloudOpen && (
-            <div className="p-4 space-y-3 bg-white">
-              <div>
-                <label className="block text-xs font-bold text-emerald-900 mb-1">Link Cadangan Cloud</label>
-                <input
-                  type="url"
-                  value={cloudForm.url}
-                  onChange={(e) => setCloudForm(prev => ({ ...prev, url: e.target.value }))}
-                  placeholder="https://script.google.com/macros/s/.../exec"
-                  className="w-full px-4 py-2.5 rounded-xl bg-emerald-50/50 border border-emerald-200 text-xs font-semibold text-emerald-950 focus:outline-none focus:ring-2 focus:ring-emerald-400"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-emerald-900 mb-1">Kode Keamanan (PIN)</label>
-                <input
-                  type="password"
-                  value={cloudForm.pin}
-                  onChange={(e) => setCloudForm(prev => ({ ...prev, pin: e.target.value }))}
-                  placeholder="Opsional"
-                  autoComplete="off"
-                  className="w-full px-4 py-2.5 rounded-xl bg-emerald-50/50 border border-emerald-200 text-xs font-semibold text-emerald-950 focus:outline-none focus:ring-2 focus:ring-emerald-400"
-                />
-              </div>
-
-              <div className="text-[11px] text-stone-500 space-y-0.5">
-                <p>
-                  Terakhir dicadangkan:{' '}
-                  <span className="font-bold text-emerald-900">
-                    {lastSyncedAt ? formatWIBDateTime(lastSyncedAt) : 'Belum pernah'}
-                  </span>
-                </p>
-                <p>Tersimpan otomatis di perangkat. Cadangan cloud berjalan otomatis saat tersambung internet.</p>
-              </div>
-
-              {cloudMsg.text && (
-                <p
-                  className={`text-xs font-semibold rounded-xl px-3 py-2 border ${
-                    cloudMsg.type === 'error'
-                      ? 'text-rose-800 bg-rose-50 border-rose-200'
-                      : 'text-emerald-800 bg-emerald-50 border-emerald-200'
-                  }`}
-                >
-                  {cloudMsg.text}
-                </p>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={handleSaveCloudSettings}
-                  disabled={Boolean(cloudBusy)}
-                  className="py-2.5 px-3 rounded-2xl bg-stone-100 hover:bg-stone-200 disabled:opacity-50 text-stone-800 font-bold text-xs transition-colors"
-                >
-                  Simpan Pengaturan
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCloudPush}
-                  disabled={Boolean(cloudBusy)}
-                  className="py-2.5 px-3 rounded-2xl bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-white font-extrabold text-xs shadow-md shadow-emerald-500/20 active:scale-95 transition-all"
-                >
-                  {cloudBusy === 'push' ? 'Mencadangkan...' : 'Cadangkan Sekarang'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCloudPull}
-                  disabled={Boolean(cloudBusy)}
-                  className="py-2.5 px-3 rounded-2xl bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-900 border border-amber-200 font-extrabold text-xs transition-colors"
-                >
-                  {cloudBusy === 'pull' ? 'Mengambil...' : 'Ambil Data dari Cloud'}
-                </button>
-              </div>
-            </div>
-          )}
+      {/* SEKSI: PEMELIHARAAN DATA (KAPASITAS & ARSIP TRANSAKSI > 5 BULAN) */}
+      <div className="bg-white rounded-3xl p-5 sm:p-6 border border-emerald-100 shadow-sm shadow-emerald-100/50 space-y-4">
+        <div className="flex items-center gap-2.5 pb-3 border-b border-emerald-100">
+          <div className="w-10 h-10 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center flex-shrink-0">
+            <Archive className="w-5 h-5" />
+          </div>
+          <div>
+            <h4 className="font-extrabold text-base text-emerald-950">Pemeliharaan Data</h4>
+            <p className="text-xs text-stone-500">
+              Pantau kapasitas data di perangkat dan arsipkan transaksi lunas yang sudah lama.
+            </p>
+          </div>
         </div>
+
+        {/* Bar Indikator Kapasitas Ramah */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs font-bold">
+            <span className="text-emerald-950">
+              Kapasitas Data di Perangkat: {storageUsage.percent}%
+            </span>
+            <span
+              className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold ${
+                storageUsage.level === 'danger'
+                  ? 'bg-rose-100 text-rose-700'
+                  : storageUsage.level === 'warn'
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'bg-emerald-100 text-emerald-800'
+              }`}
+            >
+              {storageUsage.level === 'danger'
+                ? 'Hampir penuh'
+                : storageUsage.level === 'warn'
+                  ? 'Mulai penuh'
+                  : 'Aman'}
+            </span>
+          </div>
+          <div className="w-full h-2.5 rounded-full bg-stone-100 overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${
+                storageUsage.level === 'danger'
+                  ? 'bg-rose-500'
+                  : storageUsage.level === 'warn'
+                    ? 'bg-amber-500'
+                    : 'bg-emerald-500'
+              }`}
+              style={{ width: `${Math.max(storageUsage.percent, 2)}%` }}
+            />
+          </div>
+        </div>
+
+        {/* Status Transaksi Lunas > 5 Bulan (150 Hari) */}
+        {oldPaidOrders.length > 0 ? (
+          <div className="p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <p className="text-xs font-bold text-amber-950 leading-relaxed">
+              Ditemukan <strong>{oldPaidOrders.length}</strong> transaksi lunas lebih dari 5 bulan.
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowPruneModal(true)}
+              className="px-4 py-2.5 rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-sm shadow-emerald-500/20 active:scale-95 transition-all flex-shrink-0"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Arsip &amp; Bersihkan</span>
+            </button>
+          </div>
+        ) : (
+          <p className="text-xs text-stone-500 font-medium">
+            Belum ada transaksi lebih dari 5 bulan yang perlu dibersihkan.
+          </p>
+        )}
       </div>
 
       {/* SEKSI 3: PENYEDERHANAAN UI RESET DATA APLIKASI (SATU TOMBOL UTAMA) */}
@@ -1096,9 +1146,14 @@ export default function SettingsPage() {
           <span>Informasi KokiKasir</span>
         </h4>
         <p className="text-stone-500 leading-relaxed">
-          Versi 1.3 • Seluruh data transaksi, menu, dan pengaturan toko tersimpan otomatis di perangkat tanpa memerlukan sambungan internet.
+          Seluruh data transaksi, menu, dan pengaturan toko tersimpan otomatis di perangkat tanpa memerlukan sambungan internet.
         </p>
       </div>
+
+      {/* Footer Versi Minimalis */}
+      <p className="text-center text-xs text-stone-400 font-medium pt-1">
+        KokiKasir v1.0.0 • Developed by Elson Silverone
+      </p>
 
       {/* MODAL RESET DATA APLIKASI (CHECKBOX GRANULAR & KONFIRMASI GANDA) */}
       {showResetModal && (
@@ -1274,6 +1329,59 @@ export default function SettingsPage() {
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL KONFIRMASI ARSIP & BERSIHKAN TRANSAKSI > 5 BULAN */}
+      {showPruneModal && oldPaidOrders.length > 0 && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-emerald-100 space-y-4">
+            <div className="flex items-start justify-between pb-3 border-b border-emerald-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center flex-shrink-0">
+                  <Archive className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-emerald-950">
+                    Arsip &amp; Bersihkan Transaksi Lama
+                  </h3>
+                  <span className="text-[11px] text-stone-500 font-semibold">
+                    {oldPaidOrders.length} transaksi lunas lebih dari 5 bulan
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPruneModal(false)}
+                className="w-8 h-8 rounded-full bg-stone-100 text-stone-500 flex items-center justify-center hover:bg-stone-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-stone-600 leading-relaxed">
+              Hanya transaksi <strong>lunas</strong> yang berumur lebih dari 5 bulan (150 hari) yang akan dibersihkan. Tagihan yang masih terbuka tidak akan terpengaruh.
+            </p>
+
+            <div className="space-y-2.5 pt-1">
+              <button
+                type="button"
+                onClick={handleExportAndPruneOld}
+                className="w-full py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-white font-extrabold text-xs shadow-md shadow-emerald-500/25 flex items-center justify-center gap-1.5 active:scale-95 transition-all"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                <span>Export Excel &amp; Bersihkan</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handlePruneOldWithoutExport}
+                className="w-full py-3 rounded-2xl bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs transition-colors"
+              >
+                Bersihkan Tanpa Export
+              </button>
+            </div>
           </div>
         </div>
       )}
