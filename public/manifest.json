@@ -2,6 +2,7 @@
   "name": "KokiKasir",
   "short_name": "KokiKasir",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#ecfdf5",
   "theme_color": "#10b981",
