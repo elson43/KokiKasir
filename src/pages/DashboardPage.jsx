@@ -180,11 +180,8 @@ export default function DashboardPage() {
 
     const blob = await generateQrisShareCardBlob({
       storeName: storeSettings?.name || 'KokiKasir',
-      customerName: selectedOrder.customerName,
       totalAmount: selectedOrder.total,
-      qrImageSrc,
-      isDynamic,
-      merchantName: storeSettings?.qrisMerchantName || ''
+      qrImageSrc
     });
     return { blob, isDynamic };
   };
@@ -207,7 +204,7 @@ export default function DashboardPage() {
 
       const storeName = storeSettings?.name || 'KokiKasir';
       const totalFormatted = selectedOrder.total.toLocaleString('id-ID');
-      const shareText = `Halo ${selectedOrder.customerName}, berikut QRIS pembayaran ${storeName} sebesar Rp ${totalFormatted}. Terima kasih!`;
+      const shareText = `Berikut QRIS pembayaran ${storeName} sebesar Rp ${totalFormatted}. Terima kasih!`;
       const file = new File([built.blob], 'qris-pembayaran.png', { type: 'image/png' });
 
       if (typeof navigator !== 'undefined' && navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -1254,9 +1251,8 @@ export default function DashboardPage() {
                 </div>
               </div>
 
-              {/* Customer, Type & Cashier */}
+              {/* Type & Cashier */}
               <div className="text-[11px] pb-2 border-b border-dashed border-stone-300">
-                <div>Pelanggan: <span className="font-bold">{completedOrder.customerName}</span></div>
                 <div>Tipe: <span className="font-bold">{completedOrder.orderType}</span></div>
                 {storeSettings?.cashierName?.trim() && (
                   <div>Kasir: <span className="font-bold">{storeSettings.cashierName.trim()}</span></div>
@@ -1529,7 +1525,6 @@ export default function DashboardPage() {
             </div>
 
             <div className="text-[11px] pb-2 border-b border-dashed border-stone-300">
-              <div>Pelanggan: <span className="font-bold">{silentPrintOrder.customerName}</span></div>
               <div>Tipe: <span className="font-bold">{silentPrintOrder.orderType}</span></div>
               {storeSettings?.cashierName?.trim() && (
                 <div>Kasir: <span className="font-bold">{storeSettings.cashierName.trim()}</span></div>

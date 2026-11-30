@@ -831,7 +831,6 @@ export async function buildReceiptEscPos(order, storeSettings = {}) {
 
   b.align(0).line(DIVIDER);
   b.line(`${dateText} ${time} WIB`);
-  b.line(`Pelanggan: ${order?.customerName || '-'}`);
   b.line(`Tipe: ${order?.orderType || '-'}`);
   const cashier = String(storeSettings?.cashierName || '').trim();
   if (cashier) b.line(`Kasir  : ${cashier}`);
