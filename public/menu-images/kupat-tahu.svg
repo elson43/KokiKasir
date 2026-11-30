@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 280" width="280" height="280">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ecfdf5"/>
+      <stop offset="100%" stop-color="#fde68a"/>
+    </linearGradient>
+    <filter id="sh" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#064e3b" flood-opacity="0.14"/>
+    </filter>
+  </defs>
+  <rect width="280" height="280" fill="url(#bg)"/>
+  <circle cx="42" cy="40" r="52" fill="#ffffff" opacity="0.22"/>
+  <circle cx="242" cy="240" r="64" fill="#ffffff" opacity="0.18"/>
+  
+    
+  <g filter="url(#sh)">
+    <circle cx="140" cy="154" r="92" fill="#ffffff" stroke="#e2e8f0" stroke-width="4"/>
+    <circle cx="140" cy="154" r="76" fill="#fafaf9" stroke="#f1f5f9" stroke-width="2"/>
+  </g>
+    <ellipse cx="140" cy="162" rx="64" ry="50" fill="#92400e" opacity="0.88"/>
+    <polygon points="108,118 134,142 108,166 82,142" fill="#ffffff" stroke="#e7e5e4" stroke-width="2.5"/>
+    <polygon points="146,124 170,146 146,168 122,146" fill="#fefce8" stroke="#e7e5e4" stroke-width="2.5"/>
+    <rect x="148" y="158" width="32" height="28" rx="6" fill="#facc15" stroke="#ca8a04" stroke-width="2"/>
+    <path d="M100 176 Q116 170 130 182 M122 188 Q138 182 152 192" stroke="#4ade80" stroke-width="4" stroke-linecap="round" fill="none"/>
+    <circle cx="114" cy="160" r="3" fill="#451a03"/><circle cx="160" cy="150" r="3" fill="#451a03"/>
+  
+</svg>

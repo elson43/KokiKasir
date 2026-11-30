@@ -1,9 +1,53 @@
-const CACHE_NAME = 'kokikasir-v1.0.0';
+const CACHE_NAME = 'kokikasir-v1.0.1';
 const APP_SHELL = [
   '/',
   '/index.html',
   '/manifest.json',
   '/logo.svg'
+];
+
+const MENU_IMAGE_ASSETS = [
+  '/menu-images/ayam-penyet-es-teh.svg',
+  '/menu-images/ayam-geprek-es-teh.svg',
+  '/menu-images/paket-lele.svg',
+  '/menu-images/paket-nila.svg',
+  '/menu-images/chicken-katsu-nasi.svg',
+  '/menu-images/jeroan-ati-ampela.svg',
+  '/menu-images/tempe-tahu.svg',
+  '/menu-images/telur-dadar.svg',
+  '/menu-images/telur-dadar-tahu.svg',
+  '/menu-images/nasi-telur.svg',
+  '/menu-images/nasi-goreng-telur.svg',
+  '/menu-images/nasi-goreng-ayam.svg',
+  '/menu-images/nasi-goreng-katsu.svg',
+  '/menu-images/kupat-tahu.svg',
+  '/menu-images/kol-goreng.svg',
+  '/menu-images/cah-kangkung.svg',
+  '/menu-images/sate-usus.svg',
+  '/menu-images/paket-gorengan.svg',
+  '/menu-images/french-fries.svg',
+  '/menu-images/sosis.svg',
+  '/menu-images/nugget.svg',
+  '/menu-images/mix-platter.svg',
+  '/menu-images/es-teh.svg',
+  '/menu-images/es-teh-tawar.svg',
+  '/menu-images/es-jeruk.svg',
+  '/menu-images/es-kopi.svg',
+  '/menu-images/es-nutrisari.svg',
+  '/menu-images/teh-hangat.svg',
+  '/menu-images/goodday.svg',
+  '/menu-images/kopi-hitam-panas.svg',
+  '/menu-images/air-es.svg',
+  '/menu-images/ice-cream-bingso.svg',
+  '/menu-images/indomie-telor.svg',
+  '/menu-images/indomie-biasa.svg',
+  '/menu-images/nasi-putih.svg',
+  '/menu-images/nasi-putih-setengah.svg',
+  '/menu-images/extra-sambal.svg',
+  '/menu-images/fallback-makanan.svg',
+  '/menu-images/fallback-tambahan.svg',
+  '/menu-images/fallback-minuman.svg',
+  '/menu-images/fallback-dll.svg'
 ];
 
 /**
@@ -33,6 +77,7 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
       await cache.addAll(APP_SHELL);
+      await Promise.allSettled(MENU_IMAGE_ASSETS.map((url) => cache.add(url)));
 
       try {
         const res = await fetch('/index.html', { cache: 'reload' });

@@ -10,7 +10,7 @@ import {
   connectPrinter,
   printReceipt
 } from '../utils/bluetoothPrinter';
-import { generateDynamicQrisPayload, renderQrisToDataUrl } from '../utils/qrisHelper';
+import { generateDynamicQrisPayload, renderQrisToDataUrl, generateQrisShareCardBlob } from '../utils/qrisHelper';
 import { logError } from '../utils/errorLogger';
 import {
   getLocalDate,
@@ -42,7 +42,10 @@ import {
   Info,
   Pencil,
   RotateCcw,
-  Bluetooth
+  Bluetooth,
+  Share2,
+  Copy,
+  Truck
 } from 'lucide-react';
 
 export default function DashboardPage() {
@@ -159,6 +162,108 @@ export default function DashboardPage() {
   const [dynamicQrisUrl, setDynamicQrisUrl] = useState('');
   const [showOriginalQris, setShowOriginalQris] = useState(false);
   const [payTimeWib, setPayTimeWib] = useState('');
+  const [qrisShareBusy, setQrisShareBusy] = useState(false);
+  const [qrisShareFeedback, setQrisShareFeedback] = useState('');
+
+  const showQrisToast = (msg) => {
+    setQrisShareFeedback(msg);
+    setTimeout(() => setQrisShareFeedback(''), 4000);
+  };
+
+  const buildCurrentQrisCard = async () => {
+    if (!selectedOrder) return null;
+    const isDynamic = Boolean(
+      storeSettings?.qrisPayload && selectedOrder.total > 0 && dynamicQrisUrl && !showOriginalQris
+    );
+    const qrImageSrc = isDynamic ? dynamicQrisUrl : qrisImage;
+    if (!qrImageSrc) return null;
+
+    const blob = await generateQrisShareCardBlob({
+      storeName: storeSettings?.name || 'KokiKasir',
+      customerName: selectedOrder.customerName,
+      totalAmount: selectedOrder.total,
+      qrImageSrc,
+      isDynamic,
+      merchantName: storeSettings?.qrisMerchantName || ''
+    });
+    return { blob, isDynamic };
+  };
+
+  const copyBlobToClipboard = async (blob) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+      throw new Error('Salin gambar tidak didukung di browser ini.');
+    }
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+  };
+
+  // Share QRIS ke WA (Web Share API dengan file di HP/PWA; salin clipboard + wa.me di desktop)
+  const handleShareQrisToWa = async () => {
+    if (!selectedOrder || qrisShareBusy) return;
+    setQrisShareBusy(true);
+    setQrisShareFeedback('');
+    try {
+      const built = await buildCurrentQrisCard();
+      if (!built) return;
+
+      const storeName = storeSettings?.name || 'KokiKasir';
+      const totalFormatted = selectedOrder.total.toLocaleString('id-ID');
+      const shareText = `Halo ${selectedOrder.customerName}, berikut QRIS pembayaran ${storeName} sebesar Rp ${totalFormatted}. Terima kasih!`;
+      const file = new File([built.blob], 'qris-pembayaran.png', { type: 'image/png' });
+
+      if (typeof navigator !== 'undefined' && navigator.canShare && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({
+            title: `QRIS ${storeName}`,
+            text: shareText,
+            files: [file]
+          });
+          return;
+        } catch (err) {
+          if (err?.name === 'AbortError') return;
+        }
+      }
+
+      // Fallback desktop: salin gambar ke clipboard + buka WhatsApp
+      try {
+        await copyBlobToClipboard(built.blob);
+        showQrisToast('Gambar disalin! Tinggal Paste (Ctrl+V) di WhatsApp');
+      } catch {
+        showQrisToast('Membuka WhatsApp dengan rincian nominal...');
+      }
+      window.open(`https://wa.me/?text=${encodeURIComponent(shareText)}`, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      logError({
+        message: `Gagal membagikan QRIS: ${err?.message || err}`,
+        stack: err?.stack,
+        route: 'qris-share'
+      });
+      showQrisToast('Gagal menyiapkan gambar QRIS.');
+    } finally {
+      setQrisShareBusy(false);
+    }
+  };
+
+  // Salin kartu QRIS langsung ke clipboard
+  const handleCopyQrisImage = async () => {
+    if (!selectedOrder || qrisShareBusy) return;
+    setQrisShareBusy(true);
+    setQrisShareFeedback('');
+    try {
+      const built = await buildCurrentQrisCard();
+      if (!built) return;
+      await copyBlobToClipboard(built.blob);
+      showQrisToast('QRIS tersalin! Tinggal Paste di WA.');
+    } catch (err) {
+      logError({
+        message: `Gagal menyalin QRIS: ${err?.message || err}`,
+        stack: err?.stack,
+        route: 'qris-copy'
+      });
+      showQrisToast('Browser ini belum mendukung salin gambar langsung.');
+    } finally {
+      setQrisShareBusy(false);
+    }
+  };
 
   // Generate QRIS dinamis setiap kali modal bayar QRIS terbuka untuk pesanan aktif
   useEffect(() => {
@@ -379,6 +484,13 @@ export default function DashboardPage() {
           <span className="px-2.5 py-0.5 sm:py-1 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 bg-amber-100 text-amber-800">
             <ShoppingBag className="w-3 h-3" />
             <span>Bungkus</span>
+          </span>
+        );
+      case 'Pesan Antar':
+        return (
+          <span className="px-2.5 py-0.5 sm:py-1 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 bg-teal-100 text-teal-800">
+            <Truck className="w-3 h-3" />
+            <span>Pesan Antar</span>
           </span>
         );
       case 'Pesan Dulu':
@@ -725,12 +837,20 @@ export default function DashboardPage() {
               ))}
             </div>
 
-            {/* Total */}
-            <div className="pt-3 border-t border-emerald-100 flex items-center justify-between">
-              <span className="text-sm font-bold text-stone-600">Total Tagihan:</span>
-              <span className="text-2xl font-black text-emerald-700">
-                Rp {selectedOrder.total.toLocaleString('id-ID')}
-              </span>
+            {/* Ongkir & Total */}
+            <div className="pt-3 border-t border-emerald-100 space-y-1.5">
+              {Number(selectedOrder.deliveryFee) > 0 && (
+                <div className="flex items-center justify-between text-xs font-bold text-teal-800">
+                  <span>Ongkir ({selectedOrder.orderType}):</span>
+                  <span>Rp {Number(selectedOrder.deliveryFee).toLocaleString('id-ID')}</span>
+                </div>
+              )}
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-bold text-stone-600">Total Tagihan:</span>
+                <span className="text-2xl font-black text-emerald-700">
+                  Rp {selectedOrder.total.toLocaleString('id-ID')}
+                </span>
+              </div>
             </div>
 
             {/* 3 Main Action Buttons as mandated by CONTEXT.md */}
@@ -990,6 +1110,36 @@ export default function DashboardPage() {
                   </div>
                 )}
 
+                {(dynamicQrisUrl || qrisImage) && (
+                  <div className="space-y-2 pt-1">
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={qrisShareBusy}
+                        onClick={handleShareQrisToWa}
+                        className="py-2.5 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-sm shadow-emerald-500/20 active:scale-95 transition-all"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>{qrisShareBusy ? 'Menyiapkan...' : 'Share ke WA'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={qrisShareBusy}
+                        onClick={handleCopyQrisImage}
+                        className="py-2.5 px-3 rounded-xl bg-white hover:bg-stone-100 disabled:opacity-50 text-stone-800 border border-stone-200 font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs active:scale-95 transition-all"
+                      >
+                        <Copy className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Salin Gambar</span>
+                      </button>
+                    </div>
+                    {qrisShareFeedback && (
+                      <p className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-1.5">
+                        {qrisShareFeedback}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 <p className="text-[11px] text-stone-500">
                   Pelanggan scan QRIS menggunakan GoPay, OVO, DANA, ShopeePay, BCA, BRI, Mandiri, dll.
                 </p>
@@ -1104,10 +1254,13 @@ export default function DashboardPage() {
                 </div>
               </div>
 
-              {/* Customer & Type */}
+              {/* Customer, Type & Cashier */}
               <div className="text-[11px] pb-2 border-b border-dashed border-stone-300">
                 <div>Pelanggan: <span className="font-bold">{completedOrder.customerName}</span></div>
                 <div>Tipe: <span className="font-bold">{completedOrder.orderType}</span></div>
+                {storeSettings?.cashierName?.trim() && (
+                  <div>Kasir: <span className="font-bold">{storeSettings.cashierName.trim()}</span></div>
+                )}
               </div>
 
               {/* Items */}
@@ -1127,6 +1280,12 @@ export default function DashboardPage() {
 
               {/* Payment Details */}
               <div className="space-y-1 text-[11px] pt-1">
+                {Number(completedOrder.deliveryFee) > 0 && (
+                  <div className="flex justify-between text-stone-600">
+                    <span>Ongkir</span>
+                    <span>Rp {Number(completedOrder.deliveryFee).toLocaleString('id-ID')}</span>
+                  </div>
+                )}
                 <div className="flex justify-between font-bold text-stone-900 text-xs">
                   <span>TOTAL</span>
                   <span>Rp {completedOrder.total.toLocaleString('id-ID')}</span>
@@ -1372,6 +1531,9 @@ export default function DashboardPage() {
             <div className="text-[11px] pb-2 border-b border-dashed border-stone-300">
               <div>Pelanggan: <span className="font-bold">{silentPrintOrder.customerName}</span></div>
               <div>Tipe: <span className="font-bold">{silentPrintOrder.orderType}</span></div>
+              {storeSettings?.cashierName?.trim() && (
+                <div>Kasir: <span className="font-bold">{storeSettings.cashierName.trim()}</span></div>
+              )}
             </div>
 
             <div className="space-y-1.5 pb-2 border-b border-dashed border-stone-300 text-[11px]">
@@ -1389,6 +1551,12 @@ export default function DashboardPage() {
             </div>
 
             <div className="space-y-1 text-[11px] pt-1">
+              {Number(silentPrintOrder.deliveryFee) > 0 && (
+                <div className="flex justify-between text-stone-600">
+                  <span>Ongkir</span>
+                  <span>Rp {Number(silentPrintOrder.deliveryFee).toLocaleString('id-ID')}</span>
+                </div>
+              )}
               <div className="flex justify-between font-bold text-stone-900 text-xs">
                 <span>TOTAL</span>
                 <span>Rp {silentPrintOrder.total.toLocaleString('id-ID')}</span>

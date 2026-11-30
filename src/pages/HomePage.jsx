@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { getLocalDate, getWIBTimeString } from '../utils/dateHelper';
+import { getMenuImage, getCategoryFallbackImage } from '../utils/menuImageHelper';
 import { 
   User, 
   Utensils, 
   ShoppingBag, 
-  Clock, 
+  Truck, 
   Plus, 
   Minus, 
   Receipt, 
@@ -15,13 +16,13 @@ import {
 } from 'lucide-react';
 
 export default function HomePage() {
-  const { menuItems, orders, setOrders, draftOrder, setDraftOrder, setActiveNav } = useApp();
+  const { menuItems, orders, setOrders, draftOrder, setDraftOrder, setActiveNav, storeSettings } = useApp();
   const [selectedCategory, setSelectedCategory] = useState('Semua');
   const [errorMsg, setErrorMsg] = useState('');
   const [showCancelBillConfirm, setShowCancelBillConfirm] = useState(false);
 
   // Categories
-  const categories = ['Semua', 'Makanan', 'Minuman', 'Snack'];
+  const categories = ['Semua', 'Makanan', 'Minuman', 'Snack', 'Tambahan', 'Dll'];
 
   // Cari order asli jika sedang mode edit tagihan terbuka
   const editingOrder = draftOrder.editingOrderId
@@ -80,13 +81,16 @@ export default function HomePage() {
     return true;
   });
 
-  // Calculate totals (menghitung juga item lama yang Habis/Disembunyikan/terhapus)
+  // Calculate totals (menghitung juga item lama yang Habis/Disembunyikan/terhapus + ongkir Pesan Antar)
   const totalItemsCount = Object.values(draftOrder.items).reduce((acc, curr) => acc + (curr.quantity || 0), 0);
-  const grandTotal = Object.entries(draftOrder.items).reduce((acc, [itemId, itemData]) => {
+  const itemsSubtotal = Object.entries(draftOrder.items).reduce((acc, [itemId, itemData]) => {
     if (!itemData?.quantity) return acc;
     const { price } = getDraftItemMeta(itemId, itemData);
     return acc + (price * itemData.quantity);
   }, 0);
+  const configuredDeliveryFee = Math.max(0, Number(storeSettings?.deliveryFee) || 0);
+  const appliedDeliveryFee = draftOrder.orderType === 'Pesan Antar' ? configuredDeliveryFee : 0;
+  const grandTotal = totalItemsCount > 0 ? itemsSubtotal + appliedDeliveryFee : 0;
 
   // Quantity control helpers (mempertahankan metadata nama & harga asli jika ada)
   const handleQuantityChange = (itemId, newQty) => {
@@ -172,7 +176,7 @@ export default function HomePage() {
       });
 
     if (draftOrder.editingOrderId) {
-      // Update existing order (Open Bill injection)
+      // Update existing order (Open Bill injection; hitung ulang ongkir sesuai tipe pesanan aktif)
       setOrders(prev => prev.map(o => {
         if (o.id === draftOrder.editingOrderId) {
           return {
@@ -180,6 +184,7 @@ export default function HomePage() {
             customerName: draftOrder.customerName.trim(),
             orderType: draftOrder.orderType,
             items: orderedItems,
+            deliveryFee: appliedDeliveryFee,
             total: grandTotal,
             updatedAt: timeString
           };
@@ -193,6 +198,7 @@ export default function HomePage() {
         customerName: draftOrder.customerName.trim(),
         orderType: draftOrder.orderType,
         items: orderedItems,
+        deliveryFee: appliedDeliveryFee,
         total: grandTotal,
         status: 'UNPAID',
         createdAt: timeString,
@@ -292,20 +298,24 @@ export default function HomePage() {
               <span className="truncate">Bungkus</span>
             </button>
 
-            {/* 3. Pesan Dulu (Ambil Nanti/Online) */}
+            {/* 3. Pesan Antar (otomatis tambah ongkir) */}
             <button
               type="button"
-              onClick={() => setDraftOrder(prev => ({ ...prev, orderType: 'Pesan Dulu' }))}
+              onClick={() => setDraftOrder(prev => ({ ...prev, orderType: 'Pesan Antar' }))}
               className={`flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 py-2 px-1 sm:px-3 rounded-xl font-bold text-xs transition-all duration-200 ${
-                draftOrder.orderType === 'Pesan Dulu'
+                draftOrder.orderType === 'Pesan Antar'
                   ? 'bg-teal-600 text-white shadow-sm shadow-teal-600/30'
                   : 'text-emerald-900/70 hover:bg-white/60'
               }`}
             >
-              <Clock className="w-4 h-4 flex-shrink-0" />
+              <Truck className="w-4 h-4 flex-shrink-0" />
               <div className="flex flex-col items-center sm:items-start text-center sm:text-left truncate">
-                <span className="leading-tight truncate">Pesan Dulu</span>
-                <span className="text-[9px] font-normal opacity-90 hidden sm:inline leading-none">Ambil Nanti/Online</span>
+                <span className="leading-tight truncate">Pesan Antar</span>
+                {configuredDeliveryFee > 0 && (
+                  <span className="text-[9px] font-normal opacity-90 hidden sm:inline leading-none">
+                    +Ongkir Rp {configuredDeliveryFee.toLocaleString('id-ID')}
+                  </span>
+                )}
               </div>
             </button>
           </div>
@@ -451,10 +461,16 @@ export default function HomePage() {
                     {/* Image & Badges */}
                     <div className="relative h-28 sm:h-36 md:h-40 w-full mb-2.5 rounded-xl sm:rounded-2xl overflow-hidden bg-emerald-50">
                       <img
-                        src={item.image}
+                        src={getMenuImage(item)}
                         alt={item.name}
-                        className="w-full h-full object-cover"
+                        className="w-full h-full object-cover rounded-xl"
                         loading="lazy"
+                        onError={(e) => {
+                          const fallback = getCategoryFallbackImage(item.category);
+                          if (!e.currentTarget.src.endsWith(fallback)) {
+                            e.currentTarget.src = fallback;
+                          }
+                        }}
                       />
                       {isSoldOut && (
                         <div className="absolute inset-0 bg-stone-900/60 backdrop-blur-[2px] flex items-center justify-center p-1 text-center">
@@ -540,6 +556,9 @@ export default function HomePage() {
             <div className="flex flex-col">
               <span className="text-[11px] sm:text-xs font-semibold text-emerald-700/80">
                 {totalItemsCount} Menu Dipilih • <span className="font-bold text-emerald-900">{draftOrder.orderType}</span>
+                {appliedDeliveryFee > 0 && totalItemsCount > 0 && (
+                  <span className="text-teal-700 font-bold"> • +Ongkir Rp {appliedDeliveryFee.toLocaleString('id-ID')}</span>
+                )}
               </span>
               {/* Oversized, Bold, Emerald-700 Grand Total */}
               <div className="text-xl sm:text-3xl font-black text-emerald-700 tracking-tight">

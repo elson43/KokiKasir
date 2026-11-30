@@ -30,11 +30,14 @@ let intentionalDisconnect = false;
 let backoffAttempt = 0;
 let reconnectTimer = null;
 let watchAbortController = null;
-let visibilityBound = false;
+let lifecycleBound = false;
+let gestureFallbackBound = false;
 let autoConfig = {
   enabled: false,
   lastPrinterId: '',
-  lastPrinterName: ''
+  lastPrinterName: '',
+  knownPrinters: [],
+  onConnected: null
 };
 const listeners = new Set();
 
@@ -170,28 +173,73 @@ function attachDeviceDisconnectListener(device) {
   device.__kokikasirListenerAttached = true;
 }
 
-/** Cari perangkat yang sudah pernah dipasangkan lewat navigator.bluetooth.getDevices(). */
-async function findRememberedDevice() {
-  if (activeDevice) return activeDevice;
+/**
+ * Urutkan perangkat yang diingat dari navigator.bluetooth.getDevices():
+ * 1) lastPrinterId, 2) urutan prioritas knownPrinters (connectCount tertinggi, lalu terakhir terhubung),
+ * 3) fallback lastPrinterName.
+ */
+async function getOrderedRememberedDevices() {
+  const candidates = [];
+  const seen = new Set();
+  const pushUnique = (dev) => {
+    if (!dev) return;
+    const key = dev.id || dev.name || '';
+    if (key && seen.has(key)) return;
+    if (key) seen.add(key);
+    candidates.push(dev);
+  };
+
+  if (activeDevice) pushUnique(activeDevice);
   if (!isBluetoothSupported() || typeof navigator.bluetooth.getDevices !== 'function') {
-    return null;
+    return candidates;
   }
 
   try {
     const devices = await navigator.bluetooth.getDevices();
-    if (!Array.isArray(devices) || devices.length === 0) return null;
+    if (!Array.isArray(devices) || devices.length === 0) return candidates;
 
+    // 1. Prioritas utama: lastPrinterId
     if (autoConfig.lastPrinterId) {
-      const byId = devices.find((d) => d.id === autoConfig.lastPrinterId);
-      if (byId) return byId;
+      const byLastId = devices.find((d) => d.id === autoConfig.lastPrinterId);
+      if (byLastId) pushUnique(byLastId);
     }
+
+    // 2. Urutan knownPrinters (connectCount tertinggi, lalu lastConnectedAt terbaru)
+    const sortedKnown = [...(Array.isArray(autoConfig.knownPrinters) ? autoConfig.knownPrinters : [])]
+      .sort((a, b) => {
+        const countDiff = (b.connectCount || 0) - (a.connectCount || 0);
+        if (countDiff !== 0) return countDiff;
+        return String(b.lastConnectedAt || '').localeCompare(String(a.lastConnectedAt || ''));
+      });
+
+    sortedKnown.forEach((kp) => {
+      const match =
+        (kp.id && devices.find((d) => d.id === kp.id)) ||
+        (kp.name && devices.find((d) => d.name === kp.name));
+      if (match) pushUnique(match);
+    });
+
+    // 3. Fallback: lastPrinterName
     if (autoConfig.lastPrinterName) {
       const byName = devices.find((d) => d.name === autoConfig.lastPrinterName);
-      if (byName) return byName;
+      if (byName) pushUnique(byName);
     }
-    return null;
+
+    return candidates;
   } catch {
-    return null;
+    return candidates;
+  }
+}
+
+function notifyConnectedDevice(device) {
+  if (!device || typeof autoConfig.onConnected !== 'function') return;
+  try {
+    autoConfig.onConnected({
+      id: device.id || '',
+      name: device.name || 'Printer Bluetooth'
+    });
+  } catch {
+    // abaikan error callback
   }
 }
 
@@ -254,6 +302,14 @@ function handleDisconnected(event) {
   }
 }
 
+function handleAppResume() {
+  if (typeof document !== 'undefined' && document.hidden) return;
+  if (autoConfig.enabled && !intentionalDisconnect && !isPrinterConnected() && isBluetoothSupported()) {
+    backoffAttempt = 0;
+    tryAutoReconnect();
+  }
+}
+
 function handleVisibilityChange() {
   if (typeof document === 'undefined') return;
   if (document.hidden) {
@@ -261,48 +317,82 @@ function handleVisibilityChange() {
     stopAdvertisementWatch();
     return;
   }
-
-  if (autoConfig.enabled && !intentionalDisconnect && !isPrinterConnected() && isBluetoothSupported()) {
-    backoffAttempt = 0;
-    tryAutoReconnect();
-  }
+  handleAppResume();
 }
 
-function bindVisibilityListener() {
-  if (visibilityBound || typeof document === 'undefined') return;
+function handleFirstGestureReconnect() {
+  gestureFallbackBound = false;
+  handleAppResume();
+}
+
+function bindGestureFallback() {
+  if (gestureFallbackBound || typeof window === 'undefined') return;
+  window.addEventListener('pointerdown', handleFirstGestureReconnect, { once: true, passive: true });
+  gestureFallbackBound = true;
+}
+
+function unbindGestureFallback() {
+  if (!gestureFallbackBound || typeof window === 'undefined') return;
+  window.removeEventListener('pointerdown', handleFirstGestureReconnect);
+  gestureFallbackBound = false;
+}
+
+function bindLifecycleListeners() {
+  if (lifecycleBound || typeof document === 'undefined' || typeof window === 'undefined') return;
   document.addEventListener('visibilitychange', handleVisibilityChange);
-  visibilityBound = true;
+  window.addEventListener('pageshow', handleAppResume);
+  window.addEventListener('focus', handleAppResume);
+  lifecycleBound = true;
 }
 
-function unbindVisibilityListener() {
-  if (!visibilityBound || typeof document === 'undefined') return;
+function unbindLifecycleListeners() {
+  if (!lifecycleBound || typeof document === 'undefined' || typeof window === 'undefined') return;
   document.removeEventListener('visibilitychange', handleVisibilityChange);
-  visibilityBound = false;
+  window.removeEventListener('pageshow', handleAppResume);
+  window.removeEventListener('focus', handleAppResume);
+  lifecycleBound = false;
 }
 
 /**
  * Konfigurasi auto-reconnect Bluetooth.
  * Aktif HANYA bila `enabled === true` (mode printer Bluetooth) dan browser mendukung Web Bluetooth.
  */
-export function configureAutoReconnect({ enabled = false, lastPrinterId = '', lastPrinterName = '' } = {}) {
+export function configureAutoReconnect({
+  enabled = false,
+  lastPrinterId = '',
+  lastPrinterName = '',
+  knownPrinters = [],
+  onConnected = null
+} = {}) {
   const canRun = Boolean(enabled) && isBluetoothSupported();
   autoConfig = {
     enabled: canRun,
     lastPrinterId: lastPrinterId || '',
-    lastPrinterName: lastPrinterName || ''
+    lastPrinterName: lastPrinterName || '',
+    knownPrinters: Array.isArray(knownPrinters) ? knownPrinters : [],
+    onConnected: typeof onConnected === 'function' ? onConnected : null
   };
 
   if (!canRun) {
     stopAllReconnectActivity();
-    unbindVisibilityListener();
+    unbindLifecycleListeners();
+    unbindGestureFallback();
     notifyStatus();
     return;
   }
 
-  bindVisibilityListener();
+  bindLifecycleListeners();
 
-  if (!isPrinterConnected() && !intentionalDisconnect && (activeDevice || autoConfig.lastPrinterId || autoConfig.lastPrinterName)) {
+  const hasSavedPrinter = Boolean(
+    activeDevice ||
+    autoConfig.lastPrinterId ||
+    autoConfig.lastPrinterName ||
+    autoConfig.knownPrinters.length > 0
+  );
+
+  if (!isPrinterConnected() && !intentionalDisconnect && hasSavedPrinter) {
     backoffAttempt = 0;
+    bindGestureFallback();
     tryAutoReconnect();
   }
 }
@@ -320,21 +410,29 @@ export async function tryAutoReconnect() {
   notifyStatus();
 
   try {
-    const device = await findRememberedDevice();
-    if (!device) {
+    const candidates = await getOrderedRememberedDevices();
+    if (candidates.length === 0) {
       // Tidak ada perangkat yang diingat (mis. browser tidak mendukung getDevices) — berhenti senyap
       stopAllReconnectActivity();
+      unbindGestureFallback();
       return false;
     }
 
-    attachDeviceDisconnectListener(device);
-    const characteristic = await connectGattWithTimeout(device);
+    for (const device of candidates) {
+      try {
+        attachDeviceDisconnectListener(device);
+        const characteristic = await connectGattWithTimeout(device);
+        activeDevice = device;
+        activeCharacteristic = characteristic;
+        stopAllReconnectActivity();
+        unbindGestureFallback();
+        notifyConnectedDevice(device);
+        return true;
+      } catch {
+        // Coba kandidat prioritas berikutnya
+      }
+    }
 
-    activeDevice = device;
-    activeCharacteristic = characteristic;
-    stopAllReconnectActivity();
-    return true;
-  } catch {
     activeCharacteristic = null;
     return false;
   } finally {
@@ -382,6 +480,8 @@ export async function connectPrinter() {
       lastPrinterName: info.name
     };
 
+    unbindGestureFallback();
+    notifyConnectedDevice(device);
     return info;
   } finally {
     isConnecting = false;
@@ -393,6 +493,7 @@ export async function connectPrinter() {
 export function disconnectPrinter() {
   intentionalDisconnect = true;
   stopAllReconnectActivity();
+  unbindGestureFallback();
   try {
     if (activeDevice?.gatt?.connected) activeDevice.gatt.disconnect();
   } catch {
@@ -408,18 +509,24 @@ async function ensureConnected() {
   if (activeDevice && activeCharacteristic && activeDevice.gatt.connected) return true;
   if (isConnecting) return false;
 
-  const device = await findRememberedDevice();
-  if (!device) return false;
+  const candidates = await getOrderedRememberedDevices();
+  if (candidates.length === 0) return false;
 
   isConnecting = true;
   notifyStatus();
   try {
-    attachDeviceDisconnectListener(device);
-    const characteristic = await connectGattWithTimeout(device);
-    activeDevice = device;
-    activeCharacteristic = characteristic;
-    return true;
-  } catch {
+    for (const device of candidates) {
+      try {
+        attachDeviceDisconnectListener(device);
+        const characteristic = await connectGattWithTimeout(device);
+        activeDevice = device;
+        activeCharacteristic = characteristic;
+        notifyConnectedDevice(device);
+        return true;
+      } catch {
+        // lanjut kandidat berikutnya
+      }
+    }
     activeCharacteristic = null;
     return false;
   } finally {
@@ -726,6 +833,8 @@ export async function buildReceiptEscPos(order, storeSettings = {}) {
   b.line(`${dateText} ${time} WIB`);
   b.line(`Pelanggan: ${order?.customerName || '-'}`);
   b.line(`Tipe: ${order?.orderType || '-'}`);
+  const cashier = String(storeSettings?.cashierName || '').trim();
+  if (cashier) b.line(`Kasir  : ${cashier}`);
   b.line(DIVIDER);
 
   // Daftar item
@@ -740,6 +849,12 @@ export async function buildReceiptEscPos(order, storeSettings = {}) {
   });
 
   b.line(DIVIDER);
+
+  // Ongkir (jika Pesan Antar / deliveryFee > 0)
+  const deliveryFee = Number(order?.deliveryFee) || 0;
+  if (deliveryFee > 0) {
+    b.line(twoColumns('Ongkir', rupiah(deliveryFee)));
+  }
 
   // Total & pembayaran
   b.bold(true).line(twoColumns('TOTAL', rupiah(order?.total))).bold(false);

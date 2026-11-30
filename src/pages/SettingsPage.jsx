@@ -93,7 +93,8 @@ export default function SettingsPage() {
     name: storeSettings?.name || 'KokiKasir',
     phone: storeSettings?.phone || '',
     hours: storeSettings?.hours || '08:00 - 22:00 WIB',
-    bio: storeSettings?.bio || 'Terima kasih atas kunjungannya! Semoga menikmati hidangan kami.'
+    bio: storeSettings?.bio || 'Terima kasih atas kunjungannya! Semoga menikmati hidangan kami.',
+    cashierName: storeSettings?.cashierName || ''
   });
 
   const [isProcessingLogo, setIsProcessingLogo] = useState(false);
@@ -670,6 +671,21 @@ export default function SettingsPage() {
             </div>
           </div>
 
+          {/* Nama Kasir (tampil di nota bila diisi) */}
+          <div>
+            <label className="block text-xs font-bold text-emerald-900 mb-1 flex items-center gap-1">
+              <span>Nama Kasir (tampil di nota)</span>
+              <span className="text-[11px] font-medium text-stone-400">• Opsional</span>
+            </label>
+            <input
+              type="text"
+              value={storeForm.cashierName || ''}
+              onChange={(e) => setStoreForm(prev => ({ ...prev, cashierName: e.target.value }))}
+              placeholder="Contoh: Budi / Shift Pagi"
+              className="w-full px-4 py-2.5 rounded-xl bg-emerald-50/50 border border-emerald-200 text-sm font-semibold text-emerald-950 focus:outline-none focus:ring-2 focus:ring-emerald-400"
+            />
+          </div>
+
           {/* Jam Operasional */}
           <div>
             <label className="block text-xs font-bold text-emerald-900 mb-1 flex items-center gap-1">
@@ -1152,7 +1168,7 @@ export default function SettingsPage() {
 
       {/* Footer Versi Minimalis */}
       <p className="text-center text-xs text-stone-400 font-medium pt-1">
-        KokiKasir v1.0.0 • Developed by Elson Silverone
+        KokiKasir v1.0.1 • Developed by Elson Silverone
       </p>
 
       {/* MODAL RESET DATA APLIKASI (CHECKBOX GRANULAR & KONFIRMASI GANDA) */}

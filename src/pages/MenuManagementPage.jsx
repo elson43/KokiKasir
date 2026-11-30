@@ -1,6 +1,12 @@
 import React, { useState, useRef, useMemo } from 'react';
-import { useApp } from '../context/AppContext';
+import { useApp, DEFAULT_MENU, mergeMissingDefaultMenu } from '../context/AppContext';
 import { compressImageToBase64 } from '../utils/imageHelper';
+import {
+  getMenuImage,
+  getDefaultMenuImage,
+  getCategoryFallbackImage,
+  isCustomMenuImage
+} from '../utils/menuImageHelper';
 import { 
   Plus, 
   Edit2, 
@@ -20,16 +26,28 @@ import {
   Utensils,
   Coffee,
   Cookie,
-  FolderOpen
+  FolderOpen,
+  Truck,
+  RotateCcw
 } from 'lucide-react';
 
-const DEFAULT_CATEGORIES = ['Makanan', 'Minuman', 'Snack'];
+const DEFAULT_CATEGORIES = ['Makanan', 'Minuman', 'Snack', 'Tambahan', 'Dll'];
 
 export default function MenuManagementPage() {
-  const { menuItems, setMenuItems } = useApp();
+  const { menuItems, setMenuItems, storeSettings, setStoreSettings } = useApp();
   const [editingItem, setEditingItem] = useState(null);
   const [showModal, setShowModal] = useState(false);
   const [isProcessingImage, setIsProcessingImage] = useState(false);
+
+  // Hitung item DEFAULT_MENU yang belum ada di daftar menu pengguna
+  const missingDefaultCount = useMemo(() => {
+    const existingNames = new Set(menuItems.map((m) => String(m?.name || '').trim().toLowerCase()));
+    return DEFAULT_MENU.filter((m) => !existingNames.has(m.name.trim().toLowerCase())).length;
+  }, [menuItems]);
+
+  const handleLoadDefaultMenu = () => {
+    setMenuItems((prev) => mergeMissingDefaultMenu(prev));
+  };
 
   // File Input Refs for Gallery & Camera
   const fileInputGalleryRef = useRef(null);
@@ -297,7 +315,19 @@ export default function MenuManagementPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Tombol Muat Menu Default (hanya tampil bila ada item default yang belum masuk/terhapus) */}
+          {missingDefaultCount > 0 && (
+            <button
+              type="button"
+              onClick={handleLoadDefaultMenu}
+              className="px-3.5 py-2.5 rounded-2xl bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold text-xs flex items-center gap-1.5 border border-stone-200 transition-all active:scale-95"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Muat Menu Default ({missingDefaultCount})</span>
+            </button>
+          )}
+
           {/* Toggle Multi-Select Mode Button */}
           {menuItems.length > 0 && (
             <button
@@ -326,6 +356,36 @@ export default function MenuManagementPage() {
             <Plus className="w-4 h-4" />
             <span>Tambah Menu</span>
           </button>
+        </div>
+      </div>
+
+      {/* Kartu Pengaturan Ringkas: Ongkir Pesan Antar */}
+      <div className="bg-white rounded-3xl p-4 sm:p-5 border border-emerald-100 shadow-sm shadow-emerald-100/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-2xl bg-teal-50 text-teal-700 border border-teal-100 flex items-center justify-center flex-shrink-0">
+            <Truck className="w-5 h-5" />
+          </div>
+          <div>
+            <h4 className="font-extrabold text-sm text-emerald-950">Ongkir Pesan Antar</h4>
+            <p className="text-[11px] text-stone-500">
+              Otomatis ditambahkan saat memilih tipe <strong>Pesan Antar</strong>.
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-extrabold text-emerald-800">Rp</span>
+          <input
+            type="number"
+            min="0"
+            step="500"
+            value={storeSettings?.deliveryFee ?? 2000}
+            onChange={(e) => {
+              const raw = e.target.value;
+              const num = raw === '' ? 0 : Math.max(0, Math.round(Number(raw) || 0));
+              setStoreSettings(prev => ({ ...prev, deliveryFee: num }));
+            }}
+            className="w-32 px-3.5 py-2 rounded-xl bg-emerald-50/60 border border-emerald-200 text-sm font-black text-emerald-950 focus:outline-none focus:ring-2 focus:ring-emerald-400"
+          />
         </div>
       </div>
 
@@ -484,9 +544,16 @@ export default function MenuManagementPage() {
                                 {/* Image & Badges */}
                                 <div className="relative h-28 sm:h-36 rounded-xl sm:rounded-2xl overflow-hidden mb-2.5 bg-stone-100">
                                   <img
-                                    src={item.image || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&auto=format&fit=crop&q=80'}
+                                    src={getMenuImage(item)}
                                     alt={item.name}
-                                    className="w-full h-full object-cover pointer-events-none"
+                                    loading="lazy"
+                                    className="w-full h-full object-cover rounded-xl pointer-events-none"
+                                    onError={(e) => {
+                                      const fallback = getCategoryFallbackImage(item.category);
+                                      if (!e.currentTarget.src.endsWith(fallback)) {
+                                        e.currentTarget.src = fallback;
+                                      }
+                                    }}
                                   />
 
                                   {/* Status Badge */}
@@ -687,37 +754,60 @@ export default function MenuManagementPage() {
               />
 
               {formData.image ? (
-                <div className="relative rounded-2xl overflow-hidden border border-emerald-200 bg-stone-50 h-36 group">
-                  <img
-                    src={formData.image}
-                    alt="Preview"
-                    className="w-full h-full object-cover"
-                  />
-                  <div className="absolute inset-0 bg-stone-900/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => fileInputCameraRef.current?.click()}
-                      className="px-2.5 py-1.5 rounded-xl bg-white text-stone-800 text-xs font-bold flex items-center gap-1 shadow-md"
-                    >
-                      <Camera className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Kamera</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => fileInputGalleryRef.current?.click()}
-                      className="px-2.5 py-1.5 rounded-xl bg-white text-stone-800 text-xs font-bold flex items-center gap-1 shadow-md"
-                    >
-                      <Upload className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Galeri</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setFormData(prev => ({ ...prev, image: '' }))}
-                      className="p-1.5 rounded-xl bg-rose-500 text-white text-xs font-bold shadow-md"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                <div className="space-y-2">
+                  <div className="relative rounded-2xl overflow-hidden border border-emerald-200 bg-stone-50 h-36 group">
+                    <img
+                      src={formData.image}
+                      alt="Preview"
+                      className="w-full h-full object-cover"
+                      onError={(e) => {
+                        const fallback = getCategoryFallbackImage(formData.category);
+                        if (!e.currentTarget.src.endsWith(fallback)) {
+                          e.currentTarget.src = fallback;
+                        }
+                      }}
+                    />
+                    <div className="absolute inset-0 bg-stone-900/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => fileInputCameraRef.current?.click()}
+                        className="px-2.5 py-1.5 rounded-xl bg-white text-stone-800 text-xs font-bold flex items-center gap-1 shadow-md"
+                      >
+                        <Camera className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Kamera</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => fileInputGalleryRef.current?.click()}
+                        className="px-2.5 py-1.5 rounded-xl bg-white text-stone-800 text-xs font-bold flex items-center gap-1 shadow-md"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Galeri</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFormData(prev => ({ ...prev, image: '' }))}
+                        className="p-1.5 rounded-xl bg-rose-500 text-white text-xs font-bold shadow-md"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
+                  {isCustomMenuImage(formData.image) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFormData(prev => ({
+                          ...prev,
+                          image: getDefaultMenuImage({ name: prev.name, category: prev.category })
+                        }))
+                      }
+                      className="w-full py-2 px-3 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Gunakan Gambar Bawaan</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="grid grid-cols-2 gap-2">
@@ -780,6 +870,8 @@ export default function MenuManagementPage() {
                   <option value="Makanan">Makanan</option>
                   <option value="Minuman">Minuman</option>
                   <option value="Snack">Snack</option>
+                  <option value="Tambahan">Tambahan</option>
+                  <option value="Dll">Dll</option>
                 </select>
               </div>
 

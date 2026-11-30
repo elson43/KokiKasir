@@ -320,3 +320,148 @@ export function renderQrisToDataUrl(qrisPayload) {
     color: { dark: '#000000', light: '#FFFFFF' }
   });
 }
+
+
+/* ───────────────────────────── Kartu Gambar QRIS untuk Share ───────────────────────────── */
+
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+/**
+ * Buat kartu gambar QRIS (PNG Blob) berisi Nama Toko, Nama Pelanggan, Total Tagihan,
+ * gambar QRIS aktif (dinamis atau statis), dan keterangan singkat.
+ *
+ * @param {object} opts
+ * @param {string} opts.storeName
+ * @param {string} opts.customerName
+ * @param {number} opts.totalAmount
+ * @param {string} opts.qrImageSrc - data URL QRIS dinamis atau gambar QRIS statis
+ * @param {boolean} [opts.isDynamic]
+ * @param {string} [opts.merchantName]
+ * @returns {Promise<Blob>}
+ */
+export async function generateQrisShareCardBlob({
+  storeName = 'KokiKasir',
+  customerName = '',
+  totalAmount = 0,
+  qrImageSrc = '',
+  isDynamic = false,
+  merchantName = ''
+} = {}) {
+  if (!qrImageSrc) throw new Error('Gambar QRIS belum tersedia.');
+
+  const qrImg = await loadImageElement(qrImageSrc);
+
+  const width = 640;
+  const height = 860;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+
+  // Latar lembut Jade Ornament
+  ctx.fillStyle = '#ecfdf5';
+  ctx.fillRect(0, 0, width, height);
+
+  // Kartu putih utama
+  drawRoundedRect(ctx, 28, 28, width - 56, height - 56, 32);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#d1fae5';
+  ctx.stroke();
+
+  // Header Nama Toko
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#022c22';
+  ctx.font = '800 30px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+  ctx.fillText(String(storeName || 'KokiKasir').slice(0, 32), width / 2, 92);
+
+  // Badge QRIS Dinamis / Pembayaran
+  const badgeText = isDynamic ? 'QRIS DINAMIS' : 'PEMBAYARAN QRIS';
+  drawRoundedRect(ctx, width / 2 - 110, 108, 220, 34, 17);
+  ctx.fillStyle = '#d1fae5';
+  ctx.fill();
+  ctx.fillStyle = '#065f46';
+  ctx.font = '700 15px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+  ctx.fillText(badgeText, width / 2, 130);
+
+  // Nama Pelanggan
+  ctx.fillStyle = '#57534e';
+  ctx.font = '600 18px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+  ctx.fillText(`Pelanggan: ${customerName || '-'}`, width / 2, 178);
+
+  // Kotak Total Tagihan
+  drawRoundedRect(ctx, 64, 198, width - 128, 86, 20);
+  ctx.fillStyle = '#ecfdf5';
+  ctx.fill();
+  ctx.fillStyle = '#065f46';
+  ctx.font = '600 15px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+  ctx.fillText('Total Tagihan', width / 2, 226);
+  ctx.fillStyle = '#047857';
+  ctx.font = '800 36px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+  ctx.fillText(`Rp ${Math.round(Number(totalAmount) || 0).toLocaleString('id-ID')}`, width / 2, 268);
+
+  // Bingkai gambar QRIS
+  const qrBoxSize = 400;
+  const qrBoxX = (width - qrBoxSize) / 2;
+  const qrBoxY = 310;
+  drawRoundedRect(ctx, qrBoxX, qrBoxY, qrBoxSize, qrBoxSize, 24);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#e7e5e4';
+  ctx.stroke();
+
+  // Gambar QRIS proporsional di dalam kotak
+  const pad = 20;
+  const maxInner = qrBoxSize - pad * 2;
+  const srcW = qrImg.naturalWidth || qrImg.width || maxInner;
+  const srcH = qrImg.naturalHeight || qrImg.height || maxInner;
+  const scale = Math.min(maxInner / srcW, maxInner / srcH);
+  const drawW = Math.round(srcW * scale);
+  const drawH = Math.round(srcH * scale);
+  const drawX = qrBoxX + Math.round((qrBoxSize - drawW) / 2);
+  const drawY = qrBoxY + Math.round((qrBoxSize - drawH) / 2);
+  ctx.drawImage(qrImg, drawX, drawY, drawW, drawH);
+
+  // Nama merchant (jika ada) & keterangan singkat
+  let footerY = 746;
+  if (merchantName) {
+    ctx.fillStyle = '#022c22';
+    ctx.font = '700 17px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+    ctx.fillText(String(merchantName).toUpperCase().slice(0, 36), width / 2, footerY);
+    footerY += 28;
+  }
+
+  ctx.fillStyle = '#57534e';
+  ctx.font = '500 15px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+  ctx.fillText(
+    isDynamic
+      ? 'Scan QRIS di atas — nominal terisi otomatis.'
+      : 'Scan QRIS di atas sesuai total tagihan.',
+    width / 2,
+    footerY
+  );
+  ctx.fillStyle = '#78716c';
+  ctx.font = '500 13px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+  ctx.fillText('GoPay • OVO • DANA • ShopeePay • Mobile Banking', width / 2, footerY + 24);
+
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error('Gagal membuat gambar kartu QRIS.'));
+    }, 'image/png');
+  });
+}
